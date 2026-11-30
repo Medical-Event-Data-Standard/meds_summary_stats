@@ -239,6 +239,20 @@
   },
   "meds_summary_stats_version": "0.0.0-example",
   "per_subject": {
+    "age_years": {
+      "mean": 49.0277,
+      "n": 220,
+      "quantiles": {
+        "p1": 20.57,
+        "p25": 34.0779,
+        "p5": 22.7338,
+        "p50": 48.7686,
+        "p75": 65.8742,
+        "p95": 76.5884,
+        "p99": 79.7014
+      },
+      "std": 17.4311
+    },
     "follow_up_days": {
       "mean": 422.308,
       "n": 220,

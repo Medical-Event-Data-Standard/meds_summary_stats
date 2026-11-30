@@ -483,6 +483,58 @@ class TestFollowUpDays:
         assert before["per_subject"]["follow_up_days"] == after["per_subject"]["follow_up_days"]
 
 
+def _reference_age_years(rows: list[dict]) -> list[float]:
+    """Each subject's age at the middle of follow-up, computed row by row from the definition.
+
+    Birth is the earliest timestamped ``MEDS_BIRTH`` row. The middle of follow-up is halfway between the
+    earliest and the latest counted row (timestamped, neither life event). Age is the time from birth to that
+    point, in years of 365.25 days. A subject without a timestamped birth, or without a counted row, has no
+    age.
+    """
+    births, times = {}, defaultdict(list)
+    for row in rows:
+        if row["time"] is None:
+            continue
+        if row["code"] == meds.birth_code:
+            births[row["subject_id"]] = min(births.get(row["subject_id"], row["time"]), row["time"])
+        elif row["code"] != meds.death_code:
+            times[row["subject_id"]].append(row["time"])
+    ages = []
+    for subject_id, subject_times in times.items():
+        if subject_id in births:
+            middle = min(subject_times) + (max(subject_times) - min(subject_times)) / 2
+            ages.append((middle - births[subject_id]) / timedelta(days=365.25))
+    return ages
+
+
+class TestAgeYears:
+    """``per_subject.age_years`` must be exactly the distribution its definition describes."""
+
+    @settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @given(dataset=meds_datasets_with_life_events(), max_rows=st.one_of(st.none(), st.integers(1, 60)))
+    def test_age_matches_a_row_by_row_reference(self, dataset, max_rows, tmp_path_factory):
+        rows, code_rows, n_shards = dataset
+        root = _write(tmp_path_factory.mktemp("meds"), rows, code_rows, n_shards)
+        cfg = ExtractConfig(min_cell_size=1, min_numeric_cell_size=1)
+        block = extract_summary_stats(root, cfg, max_rows_per_chunk=max_rows)["per_subject"]["age_years"]
+
+        expected = pl.Series(_reference_age_years(rows), dtype=pl.Float64)
+        assert block["n"] == expected.len()
+        if expected.is_empty():
+            assert block == {"n": 0, "suppressed": True}
+            return
+
+        # A birth recorded after the subject's events gives a negative age; it is reported, never clipped.
+        assert all(math.isfinite(v) for v in block["quantiles"].values()), block
+        tol = {"rel": 1e-5, "abs": 1e-6 * max(float(expected.abs().max()), 1.0)}
+        assert block["mean"] == pytest.approx(expected.mean(), **tol)
+        if expected.len() > 1:
+            assert block["std"] == pytest.approx(expected.std(), **tol)
+        level = {_qkey(q): q for q in cfg.quantiles}
+        for key, value in block["quantiles"].items():
+            assert value == pytest.approx(expected.quantile(level[key], "linear"), **tol)
+
+
 class TestChunkedAggregation:
     """Aggregating in bounded chunks is how extraction keeps memory flat; it must change nothing.
 

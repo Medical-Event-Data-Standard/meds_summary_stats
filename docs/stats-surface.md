@@ -434,8 +434,8 @@ thousand-shard dataset does not produce a thousand-line document.
 >>> stats["per_subject"]["n_measurements"]
 {'n': 6, 'mean': 10.3333, 'std': 4.13118, 'quantiles': {'p25': 7.0, 'p50': 9.0, 'p75': 12.5}}
 >>> sorted(stats["per_subject"])
-['follow_up_days', 'measurements_per_day', 'n_events', 'n_measurements', 'n_unique_codes',
- 'span_days']
+['age_years', 'follow_up_days', 'measurements_per_day', 'n_events', 'n_measurements',
+ 'n_unique_codes', 'span_days']
 
 ```
 
@@ -602,6 +602,35 @@ about 1.8 hours, against a mean of about 29 years for `span_days`:
 
 As with every distribution, no minimum or maximum is reported: the shortest and the longest
 follow-up belong to single subjects.
+
+### `age_years` — age at the middle of follow-up
+
+`age_years` is each subject's age halfway through their follow-up: from the earliest timestamped
+`MEDS_BIRTH` row to the midpoint of the `follow_up_days` span, in years of 365.25 days. The
+midpoint needs only the first and last counted timestamps, which extraction already keeps, so the
+field costs nothing extra; the median event time would need every subject's timestamps sorted. For
+a single stay the two are close.
+
+A subject without a timestamped `MEDS_BIRTH` row, or without a counted row, has no age and is left
+out of `n`, so `counts.n_subjects_with_birth` is an upper bound on it. A birth recorded after a
+subject's events gives a negative age. That is an error in the data, and it is reported as it is,
+never clipped.
+
+In the worked example above, subjects 1, 2 and 3 have a birth and counted rows; subject 4 has a
+birth but nothing to measure an age at:
+
+```python
+>>> per_subject["age_years"]
+{'n': 3, 'mean': 40.1936, 'std': 10.546, 'quantiles': {'p50': 40.0027}}
+
+```
+
+- Subject 1 was born on 1 January 1980, and their follow-up runs from 1 to 3 January 2020, so
+    its middle is 2 January 2020: 40.0027 years. Their death in 2025 changes nothing.
+- Subject 2 was born on 5 May 1990 and observed on 1 February 2020 from 00:00 to 06:00, so the
+    middle is 03:00: about 29.7 years.
+- Subject 3 was born on 3 March 1970, and both their rows are at 1 January 2021: about 50.8
+    years. A follow-up of zero still has a middle.
 
 `time.by_year` is the workhorse of the time block: cheap, high-count, and immediately legible when
 something goes wrong, since a timezone or epoch-parsing regression relocates whole years of data at
