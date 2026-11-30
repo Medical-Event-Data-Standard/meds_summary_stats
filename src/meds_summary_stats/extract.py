@@ -1206,7 +1206,8 @@ def _chunk_aggregates(base: pl.LazyFrame, vocab: pl.DataFrame | None) -> dict[st
             t_max=pl.col("time").max(),
             has_birth=(pl.col("code") == meds.birth_code).any(),
             has_death=(pl.col("code") == meds.death_code).any(),
-            # The inputs to `per_subject.measurements_per_day`; see `_measurements_per_day`.
+            # The inputs to `per_subject.measurements_per_day` and `follow_up_days`; see
+            # `_measurements_per_day` and `_follow_up_days`.
             n_observed=observed.sum(),
             t_observed_min=observed_time.min(),
             t_observed_max=observed_time.max(),
@@ -2159,6 +2160,39 @@ def _measurements_per_day(per_subject: pl.DataFrame) -> pl.Series:
     return per_subject.select(rate.alias("measurements_per_day")).to_series()
 
 
+def _follow_up_days(per_subject: pl.DataFrame) -> pl.Series:
+    """Each subject's follow-up in days, or null where they have none.
+
+    Follow-up runs from ``t_observed_min`` to ``t_observed_max``: the same rows as the rate, those
+    selected by :func:`_observed`. Birth is left out because it is usually decades before the record
+    starts, and death because a death recorded from a registry can come long after the last
+    encounter. Unlike ``span_days``, this is the time the dataset actually observed the subject.
+
+    A subject with a single counted timestamp has a follow-up of zero, which is a real value and is
+    kept. A subject with no counted rows at all is null, so :func:`_distribution` leaves them out.
+
+    Args:
+        per_subject: The per-subject aggregate, with ``t_observed_min`` and ``t_observed_max``.
+
+    Returns:
+        A ``Float64`` series aligned with ``per_subject``, in days.
+
+    Examples:
+        Four days, twelve hours, a single timestamp, and no counted rows at all:
+
+        >>> per_subject = pl.DataFrame({
+        ...     "t_observed_min": [datetime(2020, 1, 1), datetime(2020, 1, 1), datetime(2020, 1, 1), None],
+        ...     "t_observed_max": [datetime(2020, 1, 5), datetime(2020, 1, 1, 12), datetime(2020, 1, 1),
+        ...                        None],
+        ... })
+        >>> _follow_up_days(per_subject).to_list()
+        [4.0, 0.5, 0.0, None]
+    """
+    span = pl.col("t_observed_max") - pl.col("t_observed_min")
+    days = span.dt.total_microseconds().cast(pl.Float64) / _MICROSECONDS_PER_DAY
+    return per_subject.select(days.alias("follow_up_days")).to_series()
+
+
 def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[str, Any]:
     """Summarize the per-subject distributions.
 
@@ -2177,11 +2211,17 @@ def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[st
         ... })
         >>> block = _per_subject_block(per_subject, cfg)
         >>> sorted(block)
-        ['measurements_per_day', 'n_events', 'n_measurements', 'n_unique_codes', 'span_days']
+        ['follow_up_days', 'measurements_per_day', 'n_events', 'n_measurements', 'n_unique_codes',
+         'span_days']
         >>> block["n_measurements"]
         {'n': 2, 'mean': 15.0, 'std': 7.07107, 'quantiles': {}}
         >>> block["span_days"]["mean"]
         6.0
+
+        Follow-up leaves out the life events, so it is shorter: (3 + 2) / 2 = 2.5 days.
+
+        >>> block["follow_up_days"]["mean"]
+        2.5
 
         The rate is computed per subject and then averaged: (9 / 3 + 19 / 2) / 2 = 6.25. A ratio
         of the averages, 15 / 6 = 2.5, describes neither subject:
@@ -2203,6 +2243,7 @@ def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[st
         "n_events": _distribution(per_subject["n_events"].cast(pl.Float64), cfg),
         "n_unique_codes": _distribution(per_subject["n_unique_codes"].cast(pl.Float64), cfg),
         "span_days": _distribution(span_days, cfg),
+        "follow_up_days": _distribution(_follow_up_days(per_subject), cfg),
         "measurements_per_day": _distribution(_measurements_per_day(per_subject), cfg),
     }
 

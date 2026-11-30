@@ -434,7 +434,8 @@ thousand-shard dataset does not produce a thousand-line document.
 >>> stats["per_subject"]["n_measurements"]
 {'n': 6, 'mean': 10.3333, 'std': 4.13118, 'quantiles': {'p25': 7.0, 'p50': 9.0, 'p75': 12.5}}
 >>> sorted(stats["per_subject"])
-['measurements_per_day', 'n_events', 'n_measurements', 'n_unique_codes', 'span_days']
+['follow_up_days', 'measurements_per_day', 'n_events', 'n_measurements', 'n_unique_codes',
+ 'span_days']
 
 ```
 
@@ -443,7 +444,8 @@ other quantile would depend on the smallest or largest value (see
 [the privacy contract](#the-privacy-contract)).
 
 `span_days` runs from a subject's first timestamped row to their last, whatever the code, so it
-includes the birth row and is usually decades long.
+includes the birth row and is usually decades long. `follow_up_days` is the time the dataset
+actually observed each subject; see [below](#follow_up_days--how-long-each-subject-was-observed).
 
 ### `measurements_per_day` — each subject's own pace
 
@@ -568,6 +570,38 @@ comparison does not fail. Here the older baseline is simulated by removing the f
 ('warn', False, {'added'}, 6)
 
 ```
+
+### `follow_up_days` — how long each subject was observed
+
+`follow_up_days` uses the same rows as `measurements_per_day`: timestamped, and neither
+`MEDS_BIRTH` nor `MEDS_DEATH`. For each subject it is the time from the earliest of those rows to
+the latest, in days. This is the follow-up, or study duration, of a subject: birth would add the
+decades before the record starts, and a death taken from a registry can come long after the last
+encounter.
+
+A subject whose counted rows share one timestamp has a follow-up of zero, and that zero is kept:
+it is a real, if short, observation. Only a subject with no counted rows at all is left out of
+`n`. On the worked example above, subjects 1, 2 and 3 have follow-ups of 2, 0.25 and 0 days, and
+subject 4 has none:
+
+```python
+>>> per_subject["follow_up_days"]["n"], per_subject["follow_up_days"]["mean"]
+(3, 0.75)
+
+```
+
+On the fixture, every subject's stay lasts a couple of hours: the median follow-up is 0.075 days,
+about 1.8 hours, against a mean of about 29 years for `span_days`:
+
+```python
+>>> stats["per_subject"]["follow_up_days"]
+{'n': 6, 'mean': 0.0721624, 'std': 0.0175723, 'quantiles': {'p25': 0.063206, 'p50': 0.0747454,
+ 'p75': 0.078559}}
+
+```
+
+As with every distribution, no minimum or maximum is reported: the shortest and the longest
+follow-up belong to single subjects.
 
 `time.by_year` is the workhorse of the time block: cheap, high-count, and immediately legible when
 something goes wrong, since a timezone or epoch-parsing regression relocates whole years of data at

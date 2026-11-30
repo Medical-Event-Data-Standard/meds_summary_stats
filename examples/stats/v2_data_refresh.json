@@ -239,6 +239,20 @@
   },
   "meds_summary_stats_version": "0.0.0-example",
   "per_subject": {
+    "follow_up_days": {
+      "mean": 422.308,
+      "n": 220,
+      "quantiles": {
+        "p1": 1.0,
+        "p25": 6.0,
+        "p5": 1.95,
+        "p50": 358.403,
+        "p75": 751.024,
+        "p95": 1178.67,
+        "p99": 1328.78
+      },
+      "std": 412.021
+    },
     "measurements_per_day": {
       "mean": 0.798586,
       "n": 220,
