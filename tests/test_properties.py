@@ -21,6 +21,7 @@ import math
 import string
 from collections import defaultdict
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 import hypothesis.strategies as st
 import meds
@@ -69,6 +70,16 @@ parent_codes = st.text(string.ascii_letters + string.digits + "/_-.", min_size=0
 # Quantile levels for the extremes property: the defaults plus the deeper tails a user might
 # configure, which need even more observations before they stop touching the extremes.
 _QUANTILE_CHOICES = (0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0.999)
+
+
+def _moment_step(std: float | None, n: int) -> float:
+    """The rounding step ``_round_moments`` uses at most: ten times the smallest power of ten >= std/n.
+
+    The factor of ten absorbs the floating-point boundary where ``std / n`` is itself a power of ten.
+    """
+    if not std or n < 1:
+        return 0.0
+    return 10.0 ** (math.ceil(math.log10(std / n)) + 1)
 
 
 @st.composite
@@ -252,38 +263,41 @@ class TestPrivacyInvariants:
     @settings(max_examples=300, deadline=None)
     @given(
         values=st.lists(
-            st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False), min_size=1, max_size=150
+            st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False), min_size=1, max_size=450
         ),
         floor=st.integers(1, 30),
         quantiles=st.lists(st.sampled_from(_QUANTILE_CHOICES), min_size=1, max_size=7, unique=True),
         up=st.floats(1, 1e6),
         down=st.floats(1, 1e6),
     )
-    def test_no_quantile_depends_on_the_smallest_or_largest_value(self, values, floor, quantiles, up, down):
-        """Invariant 3, stated as what it protects: the extremes cannot be read back out.
+    def test_no_quantile_depends_on_the_floor_most_extreme_values(self, values, floor, quantiles, up, down):
+        """Invariant 3, stated as what it protects: the tails cannot be read back out.
 
         Checking for keys named ``min`` and ``max`` is not enough. With linear interpolation, a
         quantile near the tail of a small sample is a weighted mix of the two most extreme values,
         and two such quantiles in the same interval pin both values down exactly -- at ``n = 20``,
-        ``p95`` and ``p99`` give back the maximum to six significant digits.
+        ``p95`` and ``p99`` give back the maximum to six significant digits. Keeping the extremes
+        themselves out is not enough either: at ``n = 101``, ``p99`` *is* the second-largest value,
+        one subject's value with a single subject beyond it.
 
-        So the property is stated directly: making the largest value larger and the smallest value
-        smaller must leave every emitted quantile unchanged. The converse is checked too, so the
-        guarantee cannot be bought by withholding quantiles that were safe to report: each one
-        withheld really would have moved.
+        So the property is stated directly, with the same floor that governs every other cell:
+        making the ``floor`` largest values larger and the ``floor`` smallest values smaller must
+        leave every emitted quantile unchanged. Every reported quantile then has at least ``floor``
+        values beyond it on each side. The converse is checked too, so the guarantee cannot be
+        bought by withholding quantiles that were safe to report: each one withheld really would
+        have moved.
         """
         cfg = ExtractConfig(min_numeric_cell_size=floor, quantiles=tuple(quantiles))
         ordered = sorted(values)
-        raised, lowered = list(ordered), list(ordered)
-        raised[-1] += up
-        lowered[0] -= down
-        both = list(raised)
-        if len(both) > 1:
-            both[0] -= down
+        n = len(ordered)
+        k = min(floor, n)
+        raised = ordered[: n - k] + [v + up for v in ordered[n - k :]]
+        lowered = [v - down for v in ordered[:k]] + ordered[k:]
+        both = sorted([v - down for v in raised[:k]] + raised[k:])
 
         before = _distribution(pl.Series(ordered), cfg)
-        if len(ordered) < floor:
-            assert before == {"n": len(ordered), "suppressed": True}
+        if n < floor:
+            assert before == {"n": n, "suppressed": True}
             return
 
         after = _distribution(pl.Series(both), cfg)
@@ -294,7 +308,39 @@ class TestPrivacyInvariants:
                 continue
             raw = pl.Series(ordered).quantile(q, "linear")
             moved = {pl.Series(raised).quantile(q, "linear"), pl.Series(lowered).quantile(q, "linear")}
-            assert moved != {raw}, f"{_qkey(q)} withheld at n={len(ordered)} but touches neither extreme"
+            assert moved != {raw}, f"{_qkey(q)} withheld at n={n} but touches no tail value"
+
+    @settings(max_examples=300, deadline=None)
+    @given(
+        values=st.lists(st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False), min_size=2, max_size=300)
+    )
+    def test_moments_carry_no_digit_finer_than_one_value_moves_them(self, values):
+        """Invariant 4: one subject's value cannot be read back by differencing two documents.
+
+        A mean over ``n`` values and a mean over the same values plus ``x`` give back
+        ``x = (n + 1) * mean_after - n * mean_before`` exactly when both are published to full
+        precision -- which is what happens when an ETL drops or adds one subject between two
+        committed baselines. The standard deviations give back ``(x - mean_before) ** 2`` the same
+        way.
+
+        So no published digit of a mean or a standard deviation may be finer than ``std / n``: the
+        step of the last digit, multiplied back up by ``n``, is then at least one standard
+        deviation, and the differenced value is no sharper than the population it came from. The
+        property reads the digits as they are written to JSON.
+        """
+        series = pl.Series(sorted(values))
+        std = series.std()
+        assume(std is not None and std > 0)
+        n = series.len()
+        finest = math.ceil(math.log10(std / n))
+
+        doc = _distribution(series, ExtractConfig(min_numeric_cell_size=1, quantiles=()))
+        for key in ("mean", "std"):
+            published = doc[key]
+            if published == 0:
+                continue
+            exponent = Decimal(repr(published)).normalize().as_tuple().exponent
+            assert exponent >= finest, (key, published, std, n)
 
     @settings(max_examples=15, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
     @given(dataset=meds_datasets(), up=st.floats(1, 1e5), days=st.integers(1, 3650))
@@ -415,11 +461,14 @@ class TestMeasurementsPerDay:
         # Emitted values carry six significant digits; the absolute floor covers a std that is zero
         # in exact arithmetic but not in floating point.
         tol = {"rel": 1e-5, "abs": 1e-9 * float(expected.abs().max())}
-        assert block["mean"] == pytest.approx(expected.mean(), **tol)
+        # Moments are rounded to a step of at least std / n (see
+        # `test_moments_carry_no_digit_finer_than_one_value_moves_them`).
+        moments = {"rel": 1e-5, "abs": max(tol["abs"], _moment_step(expected.std(), expected.len()))}
+        assert block["mean"] == pytest.approx(expected.mean(), **moments)
         if expected.len() > 1:
-            assert block["std"] == pytest.approx(expected.std(), **tol)
-        # Quantiles that would touch a subject's extreme value are withheld (see
-        # `test_no_quantile_depends_on_the_smallest_or_largest_value`); every one that is emitted
+            assert block["std"] == pytest.approx(expected.std(), **moments)
+        # Quantiles that would touch one of the `floor` most extreme values are withheld (see
+        # `test_no_quantile_depends_on_the_floor_most_extreme_values`); every one that is emitted
         # must match the reference.
         level = {_qkey(q): q for q in cfg.quantiles}
         for key, value in block["quantiles"].items():

@@ -102,7 +102,7 @@ block:
     "n_negative": 0,
     "n_present": 1037,
     "n_zero": 0,
-    "std": 26.3615
+    "std": 26.4
   },
   "quality": {
     "n_empty_code": 0,
@@ -159,7 +159,7 @@ Re-extracting the same dataset reproduces it exactly, which is the property the 
 >>> from meds_summary_stats.compare import compare_summary_stats
 >>> from meds_summary_stats.report import render_text
 >>> print(render_text(compare_summary_stats(baseline, baseline)))
-PASS - 212 paths checked, 4 ignored, no findings.
+PASS - 192 paths checked, 4 ignored, no findings.
 
 ```
 
@@ -179,7 +179,7 @@ compare_MEDS_summary_stats examples/stats/v1_baseline.json current.json # exit 1
 >>> regressed = read_summary_stats(EXAMPLES / "stats" / "v1_etl_regression.json")
 >>> report = compare_summary_stats(baseline, regressed)
 >>> report.status, report.failed, report.counts
-('fail', True, {'error': 48, 'info': 0, 'warning': 24})
+('fail', True, {'error': 47, 'info': 0, 'warning': 24})
 
 ```
 
@@ -196,7 +196,7 @@ All three bugs are caught, each on a path that names the problem:
 
 >>> loinc = findings["code_metadata.ontology.by_vocabulary.LOINC.numeric.mean"]
 >>> loinc.baseline, loinc.current                         # Fahrenheit -> Celsius
-(103.9, 88.1595)
+(103.9, 88.2)
 
 ```
 
@@ -240,11 +240,11 @@ compare_MEDS_summary_stats examples/stats/v1_baseline.json current.json \
 >>> policy = ComparePolicy.from_dict({"on_dataset_version_change": "relax"})
 >>> relaxed = compare_summary_stats(baseline, refreshed, policy)
 >>> relaxed.status, relaxed.failed, relaxed.counts
-('warn', False, {'error': 0, 'info': 65, 'warning': 11})
+('warn', False, {'error': 0, 'info': 62, 'warning': 11})
 
 ```
 
-The 65 volume findings drop to informational. What survives as a warning is the *ordering* of the
+The 62 volume findings drop to informational. What survives as a warning is the *ordering* of the
 vocabulary by frequency, which genuinely did shift as the cohort grew, plus the file checksums,
 which are of course different files:
 
@@ -297,7 +297,7 @@ A single canonical JSON document. Roughly:
 
 ### The privacy contract
 
-The output is designed to be committable to a public repository as a baseline. Three rules, enforced
+The output is designed to be committable to a public repository as a baseline. Four rules, enforced
 structurally rather than by convention:
 
 1. **No code string is ever emitted** — at any threshold, under any flag. The vocabulary appears
@@ -310,9 +310,14 @@ structurally rather than by convention:
 2. **No small cells.** Any split, calendar-year, or ontology-vocabulary entry backed by fewer than
     `min_cell_size` distinct subjects (default 20) is dropped entirely — the key is never written,
     only a `<suppressed>` rollup of how many were dropped and their pooled volume.
-3. **No extremes.** No `min`, no `max`, anywhere. Not on values, not on timestamps. The subject with
-    the longest record is exactly where re-identification starts; quantiles replace extremes, and
-    are themselves suppressed below `min_numeric_cell_size` observations.
+3. **No extremes, and no thin tails.** No `min`, no `max`, anywhere. Not on values, not on
+    timestamps. The subject with the longest record is exactly where re-identification starts;
+    quantiles replace extremes, and a quantile is reported only when at least
+    `min_numeric_cell_size` observations (default 20) lie beyond it on each side. So `p1` and
+    `p99` need 2,001 observations and `p5` and `p95` need 401.
+4. **No differencing.** Every `mean` and `std` is rounded to the smallest power of ten at least
+    `std / n`, so two baselines that differ by one subject cannot be subtracted to give back that
+    subject's value any more precisely than the spread of the population.
 
 The one exception is deliberate, and it is where the deeper vocabulary inspection lives:
 `parent_codes` entries name concepts in published external terminologies (`LOINC/8867-4`), which are

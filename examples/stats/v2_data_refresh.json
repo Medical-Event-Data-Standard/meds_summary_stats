@@ -33,9 +33,9 @@
           "n_measurements": 1393,
           "n_subjects": 220,
           "numeric": {
-            "mean": 103.958,
+            "mean": 104.0,
             "n_finite": 1393,
-            "std": 26.6775
+            "std": 26.7
           },
           "recognized": true
         },
@@ -161,14 +161,14 @@
     "n_subjects_with_static": 220,
     "n_unique_codes": 10,
     "numeric": {
-      "mean": 103.958,
+      "mean": 104.0,
       "n_finite": 1393,
       "n_infinite": 0,
       "n_nan": 0,
       "n_negative": 0,
       "n_present": 1393,
       "n_zero": 0,
-      "std": 26.6775
+      "std": 26.7
     },
     "quality": {
       "n_empty_code": 0,
@@ -240,74 +240,54 @@
   "meds_summary_stats_version": "0.0.0-example",
   "per_subject": {
     "measurements_per_day": {
-      "mean": 0.798586,
+      "mean": 0.8,
       "n": 220,
       "quantiles": {
-        "p1": 0.00906013,
         "p25": 0.0201276,
-        "p5": 0.0105307,
         "p50": 0.0442428,
-        "p75": 1.0,
-        "p95": 3.575,
-        "p99": 6.81
+        "p75": 1.0
       },
-      "std": 1.48398
+      "std": 1.48
     },
     "n_events": {
-      "mean": 13.8955,
+      "mean": 13.9,
       "n": 220,
       "quantiles": {
-        "p1": 6.0,
         "p25": 9.0,
-        "p5": 6.0,
         "p50": 14.0,
-        "p75": 18.0,
-        "p95": 23.0,
-        "p99": 24.0
+        "p75": 18.0
       },
-      "std": 5.39601
+      "std": 5.4
     },
     "n_measurements": {
-      "mean": 13.8955,
+      "mean": 13.9,
       "n": 220,
       "quantiles": {
-        "p1": 6.0,
         "p25": 9.0,
-        "p5": 6.0,
         "p50": 14.0,
-        "p75": 18.0,
-        "p95": 23.0,
-        "p99": 24.0
+        "p75": 18.0
       },
-      "std": 5.39601
+      "std": 5.4
     },
     "n_unique_codes": {
-      "mean": 7.76818,
+      "mean": 7.77,
       "n": 220,
       "quantiles": {
-        "p1": 6.0,
         "p25": 7.0,
-        "p5": 6.0,
         "p50": 8.0,
-        "p75": 9.0,
-        "p95": 9.0,
-        "p99": 9.0
+        "p75": 9.0
       },
-      "std": 1.02743
+      "std": 1.03
     },
     "span_days": {
-      "mean": 18118.5,
+      "mean": 18100.0,
       "n": 220,
       "quantiles": {
-        "p1": 7733.63,
         "p25": 12688.4,
-        "p5": 8410.57,
         "p50": 18011.5,
-        "p75": 24191.5,
-        "p95": 27975.5,
-        "p99": 29365.1
+        "p75": 24191.5
       },
-      "std": 6376.2
+      "std": 6400.0
     }
   },
   "splits": {
@@ -330,7 +310,7 @@
     "n_subjects_in_splits_without_data": 0,
     "present": true
   },
-  "stats_schema_version": 2,
+  "stats_schema_version": 3,
   "time": {
     "by_year": {
       "2018": {

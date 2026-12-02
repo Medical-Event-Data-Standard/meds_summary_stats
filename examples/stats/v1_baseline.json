@@ -35,7 +35,7 @@
           "numeric": {
             "mean": 103.9,
             "n_finite": 1037,
-            "std": 26.3615
+            "std": 26.4
           },
           "recognized": true
         },
@@ -168,7 +168,7 @@
       "n_negative": 0,
       "n_present": 1037,
       "n_zero": 0,
-      "std": 26.3615
+      "std": 26.4
     },
     "quality": {
       "n_empty_code": 0,
@@ -240,74 +240,54 @@
   "meds_summary_stats_version": "0.0.0-example",
   "per_subject": {
     "measurements_per_day": {
-      "mean": 0.829153,
+      "mean": 0.83,
       "n": 160,
       "quantiles": {
-        "p1": 0.00930812,
         "p25": 0.0197586,
-        "p5": 0.0114798,
         "p50": 0.0475754,
-        "p75": 0.892857,
-        "p95": 3.575,
-        "p99": 7.41
+        "p75": 0.892857
       },
-      "std": 1.53534
+      "std": 1.54
     },
     "n_events": {
-      "mean": 14.1125,
+      "mean": 14.1,
       "n": 160,
       "quantiles": {
-        "p1": 6.0,
         "p25": 9.0,
-        "p5": 6.0,
         "p50": 14.0,
-        "p75": 19.0,
-        "p95": 23.0,
-        "p99": 24.0
+        "p75": 19.0
       },
-      "std": 5.53774
+      "std": 5.5
     },
     "n_measurements": {
-      "mean": 14.1125,
+      "mean": 14.1,
       "n": 160,
       "quantiles": {
-        "p1": 6.0,
         "p25": 9.0,
-        "p5": 6.0,
         "p50": 14.0,
-        "p75": 19.0,
-        "p95": 23.0,
-        "p99": 24.0
+        "p75": 19.0
       },
-      "std": 5.53774
+      "std": 5.5
     },
     "n_unique_codes": {
-      "mean": 7.775,
+      "mean": 7.78,
       "n": 160,
       "quantiles": {
-        "p1": 6.0,
         "p25": 7.0,
-        "p5": 6.0,
         "p50": 8.0,
-        "p75": 9.0,
-        "p95": 9.0,
-        "p99": 9.0
+        "p75": 9.0
       },
-      "std": 1.02761
+      "std": 1.03
     },
     "span_days": {
-      "mean": 17938.1,
+      "mean": 17900.0,
       "n": 160,
       "quantiles": {
-        "p1": 7748.24,
         "p25": 12390.3,
-        "p5": 8337.5,
         "p50": 18239.9,
-        "p75": 24185.1,
-        "p95": 27604.2,
-        "p99": 29336.7
+        "p75": 24185.1
       },
-      "std": 6395.38
+      "std": 6400.0
     }
   },
   "splits": {
@@ -330,7 +310,7 @@
     "n_subjects_in_splits_without_data": 0,
     "present": true
   },
-  "stats_schema_version": 2,
+  "stats_schema_version": 3,
   "time": {
     "by_year": {
       "2018": {
