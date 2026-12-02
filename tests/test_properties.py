@@ -488,8 +488,8 @@ def _reference_age_years(rows: list[dict]) -> list[float]:
 
     Birth is the earliest timestamped ``MEDS_BIRTH`` row. The middle of follow-up is halfway between the
     earliest and the latest counted row (timestamped, neither life event). Age is the time from birth to that
-    point, in years of 365.25 days. A subject without a timestamped birth, or without a counted row, has no
-    age.
+    point, in years of 365.25 days, with every age of 90 or more reported as 90. A subject without a
+    timestamped birth, or without a counted row, has no age.
     """
     births, times = {}, defaultdict(list)
     for row in rows:
@@ -503,7 +503,7 @@ def _reference_age_years(rows: list[dict]) -> list[float]:
     for subject_id, subject_times in times.items():
         if subject_id in births:
             middle = min(subject_times) + (max(subject_times) - min(subject_times)) / 2
-            ages.append((middle - births[subject_id]) / timedelta(days=365.25))
+            ages.append(min((middle - births[subject_id]) / timedelta(days=365.25), 90.0))
     return ages
 
 
@@ -525,7 +525,8 @@ class TestAgeYears:
             return
 
         # A birth recorded after the subject's events gives a negative age; it is reported, never clipped.
-        assert all(math.isfinite(v) for v in block["quantiles"].values()), block
+        # Ages of 90 and over are top-coded to 90, so no reported value exceeds it.
+        assert all(math.isfinite(v) and v <= 90.0 for v in block["quantiles"].values()), block
         tol = {"rel": 1e-5, "abs": 1e-6 * max(float(expected.abs().max()), 1.0)}
         assert block["mean"] == pytest.approx(expected.mean(), **tol)
         if expected.len() > 1:

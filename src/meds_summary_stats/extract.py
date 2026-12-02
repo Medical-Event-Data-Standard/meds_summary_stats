@@ -2197,6 +2197,10 @@ def _follow_up_days(per_subject: pl.DataFrame) -> pl.Series:
 #: Days in a year for ``per_subject.age_years``: the mean Julian year, so leap days average out.
 _DAYS_PER_YEAR = 365.25
 
+#: Ages at or above this are reported as this, in ``per_subject.age_years``. Ninety is where HIPAA's
+#: Safe Harbor method stops allowing an exact age, and several sources already cap there.
+AGE_TOP_CODE_YEARS = 90.0
+
 
 def _age_years(per_subject: pl.DataFrame) -> pl.Series:
     """Each subject's age at the middle of their follow-up, or null where it is undefined.
@@ -2210,6 +2214,12 @@ def _age_years(per_subject: pl.DataFrame) -> pl.Series:
     A subject without a timestamped birth, or without a counted row, has no age and is null, so
     :func:`_distribution` leaves them out. A birth recorded after the subject's events gives a
     negative age. That is an error in the data, and it is reported as it is, never clipped.
+
+    Ages of :data:`AGE_TOP_CODE_YEARS` (90) or more are top-coded to 90, before any statistic is
+    taken. The oldest subjects are few and easy to single out, which is why HIPAA's Safe Harbor
+    method only allows "90 or older". Several sources already cap or randomize ages there (eICU,
+    SICdb, MIMIC-IV, Zigong), so above 90 an age often is not even real. The mean and standard
+    deviation are therefore those of the top-coded ages.
 
     Args:
         per_subject: The per-subject aggregate, with ``t_birth``, ``t_observed_min`` and
@@ -2230,11 +2240,23 @@ def _age_years(per_subject: pl.DataFrame) -> pl.Series:
         ... })
         >>> _age_years(per_subject).to_list()
         [40.0, None, None]
+
+        A subject aged 102 is reported as 90; one whose birth comes after their events keeps their
+        negative age:
+
+        >>> late = pl.DataFrame({
+        ...     "t_birth": [datetime(1918, 1, 2), datetime(2020, 1, 3)],
+        ...     "t_observed_min": [datetime(2020, 1, 1), datetime(2020, 1, 1)],
+        ...     "t_observed_max": [datetime(2020, 1, 3), datetime(2020, 1, 1)],
+        ... })
+        >>> [round(age, 4) for age in _age_years(late).to_list()]
+        [90.0, -0.0055]
     """
     start, end = pl.col("t_observed_min"), pl.col("t_observed_max")
     middle = start + (end - start) / 2
     days = (middle - pl.col("t_birth")).dt.total_microseconds().cast(pl.Float64) / _MICROSECONDS_PER_DAY
-    return per_subject.select((days / _DAYS_PER_YEAR).alias("age_years")).to_series()
+    age = (days / _DAYS_PER_YEAR).clip(upper_bound=AGE_TOP_CODE_YEARS)
+    return per_subject.select(age.alias("age_years")).to_series()
 
 
 def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[str, Any]:

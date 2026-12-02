@@ -616,6 +616,12 @@ out of `n`, so `counts.n_subjects_with_birth` is an upper bound on it. A birth r
 subject's events gives a negative age. That is an error in the data, and it is reported as it is,
 never clipped.
 
+Ages of 90 or more are top-coded: they enter every statistic, the mean and standard deviation
+included, as exactly 90. The oldest subjects are few and easy to single out, which is why HIPAA's
+Safe Harbor method only allows "90 or older", and several sources already cap or randomize ages
+there (eICU, SICdb, MIMIC-IV, Zigong), so an exact age above 90 is often not even real. A quantile
+of 90 therefore means "90 or older".
+
 In the worked example above, subjects 1, 2 and 3 have a birth and counted rows; subject 4 has a
 birth but nothing to measure an age at:
 
