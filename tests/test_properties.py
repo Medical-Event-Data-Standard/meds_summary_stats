@@ -195,11 +195,23 @@ class TestPrivacyInvariants:
         original = extract_summary_stats(
             _write(tmp_path_factory.mktemp("meds"), rows, code_rows, n_shards), cfg
         )
+        # A parent that is itself a code of the dataset names that code, so it is renamed with it.
+        # Left alone, it would stop being an in-dataset parent and turn into an external one.
+        renamed_code_rows = [
+            {
+                **r,
+                "code": renames[r["code"]],
+                "parent_codes": None
+                if r.get("parent_codes") is None
+                else [renames.get(p, p) for p in r["parent_codes"]],
+            }
+            for r in code_rows
+        ]
         renamed = extract_summary_stats(
             _write(
                 tmp_path_factory.mktemp("meds"),
                 [{**r, "code": renames[r["code"]]} for r in rows],
-                [{**r, "code": renames[r["code"]]} for r in code_rows],
+                renamed_code_rows,
                 n_shards,
             ),
             cfg,
