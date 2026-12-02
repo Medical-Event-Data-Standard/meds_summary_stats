@@ -446,7 +446,8 @@ thousand-shard dataset does not produce a thousand-line document.
 >>> stats["per_subject"]["n_measurements"]
 {'n': 6, 'mean': 10.0, 'std': 4.0, 'quantiles': {'p25': 7.0, 'p50': 9.0, 'p75': 12.5}}
 >>> sorted(stats["per_subject"])
-['measurements_per_day', 'n_events', 'n_measurements', 'n_unique_codes', 'span_days']
+['age_years', 'follow_up_days', 'measurements_per_day', 'n_events', 'n_measurements',
+ 'n_unique_codes', 'span_days']
 
 ```
 
@@ -457,7 +458,8 @@ the median alone needs 41 subjects. The mean and standard deviation are rounded 
 the smallest power of ten at least `std / n` (see [the privacy contract](#the-privacy-contract)).
 
 `span_days` runs from a subject's first timestamped row to their last, whatever the code, so it
-includes the birth row and is usually decades long.
+includes the birth row and is usually decades long. `follow_up_days` is the time the dataset
+actually observed each subject; see [below](#follow_up_days--how-long-each-subject-was-observed).
 
 ### `measurements_per_day` — each subject's own pace
 
@@ -583,6 +585,75 @@ comparison does not fail. Here the older baseline is simulated by removing the f
 ('warn', False, {'added'}, 6)
 
 ```
+
+### `follow_up_days` — how long each subject was observed
+
+`follow_up_days` uses the same rows as `measurements_per_day`: timestamped, and neither
+`MEDS_BIRTH` nor `MEDS_DEATH`. For each subject it is the time from the earliest of those rows to
+the latest, in days. This is the follow-up, or study duration, of a subject: birth would add the
+decades before the record starts, and a death taken from a registry can come long after the last
+encounter.
+
+A subject whose counted rows share one timestamp has a follow-up of zero, and that zero is kept:
+it is a real, if short, observation. Only a subject with no counted rows at all is left out of
+`n`. On the worked example above, subjects 1, 2 and 3 have follow-ups of 2, 0.25 and 0 days, and
+subject 4 has none. Their mean, 0.75 days, is reported to the nearest day over three subjects (see
+[the privacy contract](#the-privacy-contract)):
+
+```python
+>>> per_subject["follow_up_days"]["n"], per_subject["follow_up_days"]["mean"]
+(3, 1.0)
+
+```
+
+On the fixture, every subject's stay lasts a couple of hours: the median follow-up is 0.075 days,
+about 1.8 hours, against decades for `span_days`:
+
+```python
+>>> stats["per_subject"]["follow_up_days"]
+{'n': 6, 'mean': 0.07, 'std': 0.02, 'quantiles': {'p25': 0.063206, 'p50': 0.0747454, 'p75': 0.078559}}
+
+```
+
+As with every distribution, no minimum or maximum is reported: the shortest and the longest
+follow-up belong to single subjects.
+
+### `age_years` — age at the middle of follow-up
+
+`age_years` is each subject's age halfway through their follow-up: from the earliest timestamped
+`MEDS_BIRTH` row to the midpoint of the `follow_up_days` span, in years of 365.25 days. The
+midpoint needs only the first and last counted timestamps, which extraction already keeps, so the
+field costs nothing extra; the median event time would need every subject's timestamps sorted. For
+a single stay the two are close.
+
+A subject without a timestamped `MEDS_BIRTH` row, or without a counted row, has no age and is left
+out of `n`, so `counts.n_subjects_with_birth` is an upper bound on it. A birth recorded after a
+subject's events gives a negative age. That is an error in the data, and it is reported as it is,
+never clipped.
+
+Ages of 90 or more are top-coded: they enter every statistic, the mean and standard deviation
+included, as exactly 90. The oldest subjects are few and easy to single out, which is why HIPAA's
+Safe Harbor method only allows "90 or older", and several sources already cap or randomize ages
+there (eICU, SICdb, MIMIC-IV, Zigong), so an exact age above 90 is often not even real. A quantile
+of 90 therefore means "90 or older".
+
+In the worked example above, subjects 1, 2 and 3 have a birth and counted rows; subject 4 has a
+birth but nothing to measure an age at. With a floor of two, the median of three ages has only one
+beyond it on each side and is withheld, and over three subjects the mean of 40.19 years is
+reported to the nearest 10:
+
+```python
+>>> per_subject["age_years"]
+{'n': 3, 'mean': 40.0, 'std': 10.0, 'quantiles': {}}
+
+```
+
+- Subject 1 was born on 1 January 1980, and their follow-up runs from 1 to 3 January 2020, so
+    its middle is 2 January 2020: 40.0027 years. Their death in 2025 changes nothing.
+- Subject 2 was born on 5 May 1990 and observed on 1 February 2020 from 00:00 to 06:00, so the
+    middle is 03:00: about 29.7 years.
+- Subject 3 was born on 3 March 1970, and both their rows are at 1 January 2021: about 50.8
+    years. A follow-up of zero still has a middle.
 
 `time.by_year` is the workhorse of the time block: cheap, high-count, and immediately legible when
 something goes wrong, since a timezone or epoch-parsing regression relocates whole years of data at

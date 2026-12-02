@@ -239,6 +239,26 @@
   },
   "meds_summary_stats_version": "0.0.0-example",
   "per_subject": {
+    "age_years": {
+      "mean": 49.0,
+      "n": 152,
+      "quantiles": {
+        "p25": 33.2614,
+        "p50": 48.5041,
+        "p75": 65.8742
+      },
+      "std": 18.0
+    },
+    "follow_up_days": {
+      "mean": 410.0,
+      "n": 152,
+      "quantiles": {
+        "p25": 6.0,
+        "p50": 342.951,
+        "p75": 731.862
+      },
+      "std": 400.0
+    },
     "measurements_per_day": {
       "mean": 0.9,
       "n": 152,
