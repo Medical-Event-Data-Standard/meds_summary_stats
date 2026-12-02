@@ -1206,10 +1206,12 @@ def _chunk_aggregates(base: pl.LazyFrame, vocab: pl.DataFrame | None) -> dict[st
             t_max=pl.col("time").max(),
             has_birth=(pl.col("code") == meds.birth_code).any(),
             has_death=(pl.col("code") == meds.death_code).any(),
-            # The inputs to `per_subject.measurements_per_day`; see `_measurements_per_day`.
+            # The inputs to `per_subject.measurements_per_day`, `follow_up_days` and `age_years`;
+            # see `_measurements_per_day`, `_follow_up_days` and `_age_years`.
             n_observed=observed.sum(),
             t_observed_min=observed_time.min(),
             t_observed_max=observed_time.max(),
+            t_birth=pl.when(pl.col("code") == meds.birth_code).then(pl.col("time")).min(),
         ),
         "per_code": base.group_by("code").agg(
             n_measurements=pl.len(),
@@ -2159,6 +2161,104 @@ def _measurements_per_day(per_subject: pl.DataFrame) -> pl.Series:
     return per_subject.select(rate.alias("measurements_per_day")).to_series()
 
 
+def _follow_up_days(per_subject: pl.DataFrame) -> pl.Series:
+    """Each subject's follow-up in days, or null where they have none.
+
+    Follow-up runs from ``t_observed_min`` to ``t_observed_max``: the same rows as the rate, those
+    selected by :func:`_observed`. Birth is left out because it is usually decades before the record
+    starts, and death because a death recorded from a registry can come long after the last
+    encounter. Unlike ``span_days``, this is the time the dataset actually observed the subject.
+
+    A subject with a single counted timestamp has a follow-up of zero, which is a real value and is
+    kept. A subject with no counted rows at all is null, so :func:`_distribution` leaves them out.
+
+    Args:
+        per_subject: The per-subject aggregate, with ``t_observed_min`` and ``t_observed_max``.
+
+    Returns:
+        A ``Float64`` series aligned with ``per_subject``, in days.
+
+    Examples:
+        Four days, twelve hours, a single timestamp, and no counted rows at all:
+
+        >>> per_subject = pl.DataFrame({
+        ...     "t_observed_min": [datetime(2020, 1, 1), datetime(2020, 1, 1), datetime(2020, 1, 1), None],
+        ...     "t_observed_max": [datetime(2020, 1, 5), datetime(2020, 1, 1, 12), datetime(2020, 1, 1),
+        ...                        None],
+        ... })
+        >>> _follow_up_days(per_subject).to_list()
+        [4.0, 0.5, 0.0, None]
+    """
+    span = pl.col("t_observed_max") - pl.col("t_observed_min")
+    days = span.dt.total_microseconds().cast(pl.Float64) / _MICROSECONDS_PER_DAY
+    return per_subject.select(days.alias("follow_up_days")).to_series()
+
+
+#: Days in a year for ``per_subject.age_years``: the mean Julian year, so leap days average out.
+_DAYS_PER_YEAR = 365.25
+
+#: Ages at or above this are reported as this, in ``per_subject.age_years``. Ninety is where HIPAA's
+#: Safe Harbor method stops allowing an exact age, and several sources already cap there.
+AGE_TOP_CODE_YEARS = 90.0
+
+
+def _age_years(per_subject: pl.DataFrame) -> pl.Series:
+    """Each subject's age at the middle of their follow-up, or null where it is undefined.
+
+    The reference point is halfway between ``t_observed_min`` and ``t_observed_max``, the span of
+    :func:`_follow_up_days`. The midpoint needs only the two extremes the per-subject aggregate
+    already holds, so it costs nothing extra; the median event time would need every subject's
+    timestamps kept and sorted. For a single stay the two are close. Birth is ``t_birth``, the
+    earliest timestamped ``meds.birth_code`` row.
+
+    A subject without a timestamped birth, or without a counted row, has no age and is null, so
+    :func:`_distribution` leaves them out. A birth recorded after the subject's events gives a
+    negative age. That is an error in the data, and it is reported as it is, never clipped.
+
+    Ages of :data:`AGE_TOP_CODE_YEARS` (90) or more are top-coded to 90, before any statistic is
+    taken. The oldest subjects are few and easy to single out, which is why HIPAA's Safe Harbor
+    method only allows "90 or older". Several sources already cap or randomize ages there (eICU,
+    SICdb, MIMIC-IV, Zigong), so above 90 an age often is not even real. The mean and standard
+    deviation are therefore those of the top-coded ages.
+
+    Args:
+        per_subject: The per-subject aggregate, with ``t_birth``, ``t_observed_min`` and
+            ``t_observed_max``.
+
+    Returns:
+        A ``Float64`` series aligned with ``per_subject``, in years of 365.25 days.
+
+    Examples:
+        Born 2 January 1980 and observed from 1 to 3 January 2020, so the middle of follow-up is
+        2 January 2020: 40 years of which ten hold a leap day, 14,610 days, exactly 40 years of
+        365.25 days. The second subject has no birth row, and the third no counted row:
+
+        >>> per_subject = pl.DataFrame({
+        ...     "t_birth": [datetime(1980, 1, 2), None, datetime(1990, 1, 1)],
+        ...     "t_observed_min": [datetime(2020, 1, 1), datetime(2020, 1, 1), None],
+        ...     "t_observed_max": [datetime(2020, 1, 3), datetime(2020, 1, 2), None],
+        ... })
+        >>> _age_years(per_subject).to_list()
+        [40.0, None, None]
+
+        A subject aged 102 is reported as 90; one whose birth comes after their events keeps their
+        negative age:
+
+        >>> late = pl.DataFrame({
+        ...     "t_birth": [datetime(1918, 1, 2), datetime(2020, 1, 3)],
+        ...     "t_observed_min": [datetime(2020, 1, 1), datetime(2020, 1, 1)],
+        ...     "t_observed_max": [datetime(2020, 1, 3), datetime(2020, 1, 1)],
+        ... })
+        >>> [round(age, 4) for age in _age_years(late).to_list()]
+        [90.0, -0.0055]
+    """
+    start, end = pl.col("t_observed_min"), pl.col("t_observed_max")
+    middle = start + (end - start) / 2
+    days = (middle - pl.col("t_birth")).dt.total_microseconds().cast(pl.Float64) / _MICROSECONDS_PER_DAY
+    age = (days / _DAYS_PER_YEAR).clip(upper_bound=AGE_TOP_CODE_YEARS)
+    return per_subject.select(age.alias("age_years")).to_series()
+
+
 def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[str, Any]:
     """Summarize the per-subject distributions.
 
@@ -2174,14 +2274,26 @@ def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[st
         ...     "n_observed": [9, 19],
         ...     "t_observed_min": [datetime(2020, 1, 2), datetime(2021, 1, 1)],
         ...     "t_observed_max": [datetime(2020, 1, 5), datetime(2021, 1, 3)],
+        ...     "t_birth": [datetime(1990, 1, 1), None],
         ... })
         >>> block = _per_subject_block(per_subject, cfg)
         >>> sorted(block)
-        ['measurements_per_day', 'n_events', 'n_measurements', 'n_unique_codes', 'span_days']
+        ['age_years', 'follow_up_days', 'measurements_per_day', 'n_events', 'n_measurements',
+         'n_unique_codes', 'span_days']
         >>> block["n_measurements"]
         {'n': 2, 'mean': 15.0, 'std': 7.07107, 'quantiles': {}}
         >>> block["span_days"]["mean"]
         6.0
+
+        Follow-up leaves out the life events, so it is shorter: (3 + 2) / 2 = 2.5 days.
+
+        >>> block["follow_up_days"]["mean"]
+        2.5
+
+        Only the first subject has a birth row, and one subject is below the floor of two:
+
+        >>> block["age_years"]
+        {'n': 1, 'suppressed': True}
 
         The rate is computed per subject and then averaged: (9 / 3 + 19 / 2) / 2 = 6.25. A ratio
         of the averages, 15 / 6 = 2.5, describes neither subject:
@@ -2203,6 +2315,8 @@ def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[st
         "n_events": _distribution(per_subject["n_events"].cast(pl.Float64), cfg),
         "n_unique_codes": _distribution(per_subject["n_unique_codes"].cast(pl.Float64), cfg),
         "span_days": _distribution(span_days, cfg),
+        "follow_up_days": _distribution(_follow_up_days(per_subject), cfg),
+        "age_years": _distribution(_age_years(per_subject), cfg),
         "measurements_per_day": _distribution(_measurements_per_day(per_subject), cfg),
     }
 

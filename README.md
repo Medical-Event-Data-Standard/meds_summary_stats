@@ -159,7 +159,7 @@ Re-extracting the same dataset reproduces it exactly, which is the property the 
 >>> from meds_summary_stats.compare import compare_summary_stats
 >>> from meds_summary_stats.report import render_text
 >>> print(render_text(compare_summary_stats(baseline, baseline)))
-PASS - 212 paths checked, 4 ignored, no findings.
+PASS - 232 paths checked, 4 ignored, no findings.
 
 ```
 
@@ -179,7 +179,7 @@ compare_MEDS_summary_stats examples/stats/v1_baseline.json current.json # exit 1
 >>> regressed = read_summary_stats(EXAMPLES / "stats" / "v1_etl_regression.json")
 >>> report = compare_summary_stats(baseline, regressed)
 >>> report.status, report.failed, report.counts
-('fail', True, {'error': 48, 'info': 0, 'warning': 24})
+('fail', True, {'error': 54, 'info': 0, 'warning': 28})
 
 ```
 
@@ -240,7 +240,7 @@ compare_MEDS_summary_stats examples/stats/v1_baseline.json current.json \
 >>> policy = ComparePolicy.from_dict({"on_dataset_version_change": "relax"})
 >>> relaxed = compare_summary_stats(baseline, refreshed, policy)
 >>> relaxed.status, relaxed.failed, relaxed.counts
-('warn', False, {'error': 0, 'info': 65, 'warning': 11})
+('warn', False, {'error': 0, 'info': 75, 'warning': 11})
 
 ```
 
