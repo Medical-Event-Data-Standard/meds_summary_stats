@@ -41,7 +41,7 @@ jobs:
       # from a branch build would be baked into a release. Caching buys nothing for a single
       # `uv build` in any case. (zizmor: cache-poisoning)
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.2
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: false
 
