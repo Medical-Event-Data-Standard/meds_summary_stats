@@ -55,8 +55,7 @@ The project's **Python version** is pinned in `.python-version` (3.12+). uv read
 installs the matching interpreter automatically — you don't need to manage Python yourself.
 
 The project's **version number** is managed by `setuptools-scm` from git tags. Do not hardcode
-versions in `pyproject.toml`. To release a new version, tag the commit (`git tag 0.1.0 && git push --tags`)
-and the CI release workflow publishes to PyPI.
+versions in `pyproject.toml`. To cut a release, see [Releasing](#releasing).
 
 ## Installing the Project for Development
 
@@ -199,11 +198,70 @@ Both pre-commit and pytest run in CI on every PR. Failures block merge.
 - **Commit messages**: Clear and focused. One logical change per commit.
 - **Branching**: Use feature branches and pull requests for all changes to `main`.
 - **Semantic versioning**: Managed through git tags (`git tag 0.1.0`); `setuptools-scm` derives the
-    package version from the latest tag.
+    package version from the latest tag. See [Releasing](#releasing).
 - **Notebooks**: Cell outputs are stripped on commit via `nbstripout`. Notebooks are linted via
     `nbQA` + `ruff`.
 - **GitHub Actions versions** are kept current by Dependabot (configured in
     `.github/dependabot.yml`).
+
+## Releasing
+
+A release is a git tag. Nothing in the tree records the version: `setuptools-scm` derives it from
+the tag, and pushing the tag is what publishes. There is no version bump to commit.
+
+### 1. Pick the version
+
+Tags are **bare `MAJOR.MINOR.PATCH`, with no `v` prefix** (`0.0.6`, not `v0.0.6`).
+`.github/workflows/python-build.yaml` publishes only for tags matching `[0-9]+.[0-9]+.[0-9]+*`, so a
+`v`-prefixed tag silently publishes nothing. Find the latest with `git tag --sort=-v:refname | head`.
+
+While the project is `0.x`, bump the **minor** version when the emitted document changes
+incompatibly (a `STATS_SCHEMA_VERSION` bump in `extract.py`, which makes fingerprints from the
+previous release incomparable), and the **patch** version otherwise.
+
+### 2. Tag `main` and push the tag
+
+Release from an up-to-date `main` with every PR you want in it merged and CI green:
+
+```bash
+git switch main && git pull --ff-only
+git log --oneline "$(git describe --tags --abbrev=0 --match '[0-9]*')"..HEAD # what ships
+git tag -a 0.0.6 -m "0.0.6"
+git push origin 0.0.6
+```
+
+Push the **one tag** by name. Do not use `git push --tags`: it pushes every local tag, including
+stray or experimental ones, and any of them that looks like a version is published to PyPI.
+
+### 3. Watch the release workflow
+
+The tag push runs `python-build.yaml`, which builds the sdist and wheel, publishes them to
+[PyPI](https://pypi.org/p/meds_summary_stats) through trusted publishing (the `pypi` environment),
+then signs them with Sigstore and creates a GitHub Release with generated notes:
+
+```bash
+gh run watch "$(gh run list --workflow python-build.yaml --branch 0.0.6 --limit 1 --json databaseId --jq '.[0].databaseId')"
+gh release view 0.0.6
+```
+
+A published version cannot be re-uploaded to PyPI. If the workflow fails before the publish step,
+delete the tag (`git push origin :refs/tags/0.0.6 && git tag -d 0.0.6`), fix, and tag again. If it
+fails after publishing, cut the next patch version instead.
+
+### 4. Move the floating `v0` tag
+
+The composite action, the `baseline-freshness` action and the reusable workflow are consumed as
+`@v0`. That tag does not move on its own: until you move it, consumers keep the old `action.yml`
+and miss any new action, input or workflow. After the release, point it at the release commit:
+
+```bash
+git tag -f v0 '0.0.6^{}'
+git push --force origin refs/tags/v0
+```
+
+`v0` deliberately does not match the publish workflow's tag filter, so moving it never publishes
+anything. Start a `v1` tag, rather than moving `v0`, when a change to the action's inputs or
+outputs would break existing callers.
 
 ## AI-Assisted Development
 
