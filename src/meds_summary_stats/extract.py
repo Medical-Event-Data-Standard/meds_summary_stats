@@ -32,7 +32,7 @@ from .ontology import is_recognized, key_expr, recognized_expr, vocabulary_expr
 #:
 #: Bumped whenever the meaning of an existing field changes or a digest encoding changes. Comparison
 #: refuses to diff across different values.
-STATS_SCHEMA_VERSION = 2
+STATS_SCHEMA_VERSION = 3
 
 #: Fractions of total measurement volume for which vocabulary-concentration counts are reported.
 _CONCENTRATION_LEVELS: tuple[float, ...] = (0.5, 0.9, 0.99)
@@ -111,7 +111,7 @@ def _qkey(q: float) -> str:
 
 
 def _reportable_quantiles(n: int, cfg: ExtractConfig) -> tuple[float, ...]:
-    """The configured quantiles that can be reported over ``n`` values without exposing an extreme.
+    """The configured quantiles that leave at least ``cfg.min_numeric_cell_size`` values beyond them.
 
     Every quantile in the document is computed with linear interpolation, which places quantile
     ``q`` at position ``(n - 1) * q`` in the sorted values and mixes the two values either side of
@@ -120,11 +120,15 @@ def _reportable_quantiles(n: int, cfg: ExtractConfig) -> tuple[float, ...]:
     equations in two unknowns give the maximum back exactly. That would defeat the point of
     reporting quantiles instead of a ``max``.
 
-    So a quantile is reported only if its position is at least 1 and at most ``n - 2``. Then
-    neither value it mixes is the smallest or the largest, and no change to either extreme can move
-    it. The check is the same floating-point product polars uses to place the quantile, so the two
-    cannot disagree at a boundary such as ``p5`` at ``n = 21``, which falls exactly on the second
-    value.
+    Keeping the extremes themselves out is not enough. At ``n = 101``, ``p99`` falls exactly on the
+    second-largest value: one subject's value, with a single subject beyond it. So a quantile is
+    reported only if at least ``k = cfg.min_numeric_cell_size`` values lie strictly below the lower
+    value it mixes and at least ``k`` strictly above the upper one, i.e. if its position is at least
+    ``k`` and at most ``n - 1 - k``. This is the same floor that governs every other cell, applied
+    to the tail a quantile describes; no change to the ``k`` smallest or ``k`` largest values can
+    move a reported quantile. The check is the same floating-point product polars uses to place the
+    quantile, so the two cannot disagree at a boundary such as ``p5`` at ``n = 401``, which falls
+    exactly on the 21st value.
 
     Below ``cfg.min_numeric_cell_size`` values nothing is reportable at all.
 
@@ -136,37 +140,102 @@ def _reportable_quantiles(n: int, cfg: ExtractConfig) -> tuple[float, ...]:
         The reportable subset of ``cfg.quantiles``, in order.
 
     Examples:
-        With the default quantiles and floor, the tails need more data than the floor alone
-        requires. At the floor itself only the quartiles and median survive:
+        With the default quantiles and floor of 20, every quantile needs twenty values beyond it on
+        each side. The median needs 41 values, the quartiles 81, ``p5`` and ``p95`` 401, and ``p1``
+        and ``p99`` 2,001:
 
         >>> cfg = ExtractConfig()
         >>> cfg.quantiles, cfg.min_numeric_cell_size
         ((0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99), 20)
-        >>> _reportable_quantiles(19, cfg)
-        ()
-        >>> _reportable_quantiles(20, cfg)
+        >>> _reportable_quantiles(40, cfg), _reportable_quantiles(41, cfg)
+        ((), (0.5,))
+        >>> _reportable_quantiles(81, cfg)
         (0.25, 0.5, 0.75)
-
-        ``p5`` and ``p95`` need 21 values, and ``p1`` and ``p99`` need 101:
-
-        >>> _reportable_quantiles(21, cfg)
+        >>> _reportable_quantiles(400, cfg) == _reportable_quantiles(81, cfg)
+        True
+        >>> _reportable_quantiles(401, cfg)
         (0.05, 0.25, 0.5, 0.75, 0.95)
-        >>> _reportable_quantiles(100, cfg) == _reportable_quantiles(21, cfg)
+        >>> _reportable_quantiles(2000, cfg) == _reportable_quantiles(401, cfg)
         True
-        >>> _reportable_quantiles(101, cfg) == cfg.quantiles
+        >>> _reportable_quantiles(2001, cfg) == cfg.quantiles
         True
 
-        With the floor lowered, small samples report fewer quantiles still. Even the median of two
-        values is their midpoint, a mix of both extremes, so it is withheld; three values are the
-        fewest that leave a median to report:
+        With the floor lowered to 1, only the extremes themselves are kept out. Even the median of
+        two values is their midpoint, a mix of both extremes, so it is withheld; three values are
+        the fewest that leave a median to report:
 
         >>> low = ExtractConfig(min_numeric_cell_size=1, quantiles=(0.25, 0.5, 0.75))
         >>> [_reportable_quantiles(n, low) for n in (1, 2, 3, 4, 5)]
         [(), (), (0.5,), (0.5,), (0.25, 0.5, 0.75)]
     """
-    if n < cfg.min_numeric_cell_size:
+    k = cfg.min_numeric_cell_size
+    if n < k:
         return ()
-    return tuple(q for q in cfg.quantiles if 1 <= (n - 1) * q <= n - 2)
+    k = max(k, 1)
+    return tuple(q for q in cfg.quantiles if k <= (n - 1) * q <= n - 1 - k)
+
+
+def _round_moments(mean: float | None, std: float | None, n: int) -> tuple[float | None, float | None]:
+    """Round a mean and standard deviation so that differencing two documents gives back no value.
+
+    If an ETL adds or drops one subject between two committed baselines, the two means give that
+    subject's value back as ``x = n_after * mean_after - n_before * mean_before``, and the two
+    standard deviations give back ``(x - mean_before) ** 2``. With six significant digits that is
+    exact to a fraction of a unit.
+
+    So both are rounded to the smallest power of ten that is at least ``std / n``. Multiplied back
+    up by ``n``, a rounding step of that size is at least one standard deviation, so the differenced
+    value is no sharper than the spread of the population it came from. The step is far below the
+    standard error ``std / sqrt(n)``, so it costs nothing a comparison could detect. Rounding to
+    :func:`_round_sig`'s six significant digits is applied on top, so large samples are never
+    reported more finely than before.
+
+    With no spread (``std`` of 0, or a single value) there is nothing to protect beyond what the
+    count already says -- every value equals the mean -- and only :func:`_round_sig` applies.
+
+    Args:
+        mean: The raw mean.
+        std: The raw sample standard deviation.
+        n: The number of values both were computed over.
+
+    Returns:
+        The rounded ``(mean, std)``.
+
+    Examples:
+        Twenty ages with a spread of about 18 years get a step of 1 year, so one subject more or
+        less cannot be located more finely than 20 years:
+
+        >>> _round_moments(67.19523, 18.2875, 20)
+        (67.0, 18.0)
+
+        At 2,788 subjects the step is 0.01 years, and at 364,627 it is 0.0001:
+
+        >>> _round_moments(67.19523, 18.2875, 2788)
+        (67.2, 18.29)
+        >>> _round_moments(50.24487, 21.31502, 364_627)
+        (50.2449, 21.315)
+
+        A step coarser than the units digit rounds to a multiple of it:
+
+        >>> _round_moments(123.4, 1500.0, 20)
+        (100.0, 1500.0)
+
+        Below ten values the step can exceed the standard deviation itself, which then rounds to 0
+        or to the step. That only happens with ``min_numeric_cell_size`` lowered below its default
+        of 20; from 20 values on, the step is less than half the standard deviation.
+
+        >>> _round_moments(6.25, 4.59619, 2)
+        (10.0, 0.0)
+
+        Without spread, or without values, only the significant-digit rounding applies:
+
+        >>> _round_moments(3.14159265, 0.0, 50), _round_moments(None, None, 0)
+        ((3.14159, 0.0), (None, None))
+    """
+    if mean is None or std is None or n < 1 or not math.isfinite(std) or std <= 0:
+        return _round_sig(mean), _round_sig(std)
+    digits = -math.ceil(math.log10(std / n))
+    return _round_sig(round(float(mean), digits)), _round_sig(round(float(std), digits))
 
 
 def _distribution(series: pl.Series, cfg: ExtractConfig) -> dict[str, Any]:
@@ -174,8 +243,10 @@ def _distribution(series: pl.Series, cfg: ExtractConfig) -> dict[str, Any]:
 
     Below ``cfg.min_numeric_cell_size`` non-null values, only the count is emitted: quantiles over a
     handful of observations are close to reporting the observations themselves. Above it, a
-    quantile that would depend on the smallest or largest value is left out of ``quantiles`` (see
-    :func:`_reportable_quantiles`), so small samples report fewer quantiles than large ones.
+    quantile with fewer than ``cfg.min_numeric_cell_size`` values beyond it on either side is left
+    out of ``quantiles`` (see :func:`_reportable_quantiles`), so small samples report fewer
+    quantiles than large ones. The mean and standard deviation are rounded so that two documents
+    differing by one value cannot be differenced into it (see :func:`_round_moments`).
 
     Args:
         series: The values to summarize. Nulls are excluded from every statistic.
@@ -188,22 +259,25 @@ def _distribution(series: pl.Series, cfg: ExtractConfig) -> dict[str, Any]:
         reported at this ``n``.
 
     Examples:
+        With a floor of 3, the median of seven values has three on each side and is reported. The
+        standard deviation of 2.16 over seven values is rounded to a step of 1:
+
         >>> cfg = ExtractConfig(min_numeric_cell_size=3, quantiles=(0.5,))
-        >>> _distribution(pl.Series([1.0, 2.0, 3.0, None]), cfg)
-        {'n': 3, 'mean': 2.0, 'std': 1.0, 'quantiles': {'p50': 2.0}}
+        >>> _distribution(pl.Series([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, None]), cfg)
+        {'n': 7, 'mean': 4.0, 'std': 2.0, 'quantiles': {'p50': 4.0}}
 
-        The tails are withheld until the sample is large enough that they do not touch the extremes.
-        With the default quantiles at 20 values, a record of 3,652 days among nineteen of about a
-        month cannot be read back out of what is reported:
+        The tails are withheld until the sample is large enough that twenty values lie beyond them.
+        With the default quantiles at 81 values, the quartiles are reported but nothing nearer the
+        tails, so a record of 3,652 days among eighty of under a month cannot be read back out:
 
-        >>> spans = pl.Series([10 + 1.5 * i for i in range(19)] + [3652.75])
+        >>> spans = pl.Series([10 + 0.25 * i for i in range(80)] + [3652.75])
         >>> _distribution(spans, ExtractConfig())["quantiles"]
-        {'p25': 17.125, 'p50': 24.25, 'p75': 31.375}
+        {'p25': 15.0, 'p50': 20.0, 'p75': 25.0}
 
         When no quantile can be reported, the mapping is empty rather than absent:
 
         >>> _distribution(pl.Series([1.0, 2.0]), ExtractConfig(min_numeric_cell_size=2, quantiles=(0.5,)))
-        {'n': 2, 'mean': 1.5, 'std': 0.707107, 'quantiles': {}}
+        {'n': 2, 'mean': 2.0, 'std': 1.0, 'quantiles': {}}
 
         Below the floor, the summary collapses to a bare count plus an explicit marker, so a reader
         can tell "suppressed" from "absent":
@@ -233,10 +307,11 @@ def _distribution(series: pl.Series, cfg: ExtractConfig) -> dict[str, Any]:
     n = series.len()
     if n < cfg.min_numeric_cell_size:
         return {"n": n, "suppressed": True}
+    mean, std = _round_moments(series.mean(), series.std(), n)
     return {
         "n": n,
-        "mean": _round_sig(series.mean()),
-        "std": _round_sig(series.std()),
+        "mean": mean,
+        "std": std,
         "quantiles": {
             _qkey(q): _round_sig(series.quantile(q, "linear")) for q in _reportable_quantiles(n, cfg)
         },
@@ -1682,7 +1757,7 @@ def _ontology_block(
                    'n_distinct_keys': 2,
                    'n_measurements': 500,
                    'n_subjects': 50,
-                   'numeric': {'mean': 88.5, 'n_finite': 480, 'std': 12.25},
+                   'numeric': {'mean': 88.5, 'n_finite': 480, 'std': 12.2},
                    'recognized': True}}
 
         With no code metadata at all, the block records its own absence rather than vanishing, so a
@@ -1767,11 +1842,10 @@ def _ontology_block(
             "keys_digest": digest(keys),
         }
         if (volume.get("numeric_n_finite") or 0) >= cfg.min_numeric_cell_size:
-            row["numeric"] = {
-                "n_finite": volume["numeric_n_finite"],
-                "mean": _round_sig(volume["numeric_mean"]),
-                "std": _round_sig(volume["numeric_std"]),
-            }
+            mean, std = _round_moments(
+                volume["numeric_mean"], volume["numeric_std"], volume["numeric_n_finite"]
+            )
+            row["numeric"] = {"n_finite": volume["numeric_n_finite"], "mean": mean, "std": std}
         if cfg.emit_ontology_keys:
             row["keys"] = keys
         rows.append(row)
@@ -2077,7 +2151,7 @@ def _counts_block(overall: pl.DataFrame, per_subject: pl.DataFrame) -> dict[str,
          'n_subjects_with_death': 0,
          'n_subjects_with_static': 1,
          'n_unique_codes': 5,
-         'numeric': {'mean': 1.23457,
+         'numeric': {'mean': 1.23,
                      'n_finite': 59,
                      'n_infinite': 0,
                      'n_nan': 1,
@@ -2088,6 +2162,7 @@ def _counts_block(overall: pl.DataFrame, per_subject: pl.DataFrame) -> dict[str,
          'quality': {'n_empty_code': 0, 'n_null_code': 0, 'n_null_subject_id': 0}}
     """
     row = overall.to_dicts()[0]
+    mean, std = _round_moments(row["numeric_mean"], row["numeric_std"], row["numeric_n_finite"] or 0)
     return {
         "n_subjects": row["n_subjects"],
         "n_measurements": row["n_measurements"],
@@ -2104,8 +2179,8 @@ def _counts_block(overall: pl.DataFrame, per_subject: pl.DataFrame) -> dict[str,
             "n_infinite": row["numeric_n_infinite"],
             "n_negative": row["numeric_n_negative"],
             "n_zero": row["numeric_n_zero"],
-            "mean": _round_sig(row["numeric_mean"]),
-            "std": _round_sig(row["numeric_std"]),
+            "mean": mean,
+            "std": std,
         },
         "quality": {
             "n_null_subject_id": row["n_null_subject_id"],
@@ -2281,14 +2356,16 @@ def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[st
         ['age_years', 'follow_up_days', 'measurements_per_day', 'n_events', 'n_measurements',
          'n_unique_codes', 'span_days']
         >>> block["n_measurements"]
-        {'n': 2, 'mean': 15.0, 'std': 7.07107, 'quantiles': {}}
-        >>> block["span_days"]["mean"]
-        6.0
+        {'n': 2, 'mean': 20.0, 'std': 10.0, 'quantiles': {}}
 
-        Follow-up leaves out the life events, so it is shorter: (3 + 2) / 2 = 2.5 days.
+        Over two subjects the moments are rounded to a step of 10, which keeps a subject added or
+        dropped in the next document from being read out of the difference (see
+        :func:`_round_moments`). The per-subject values underneath show the definitions better.
 
-        >>> block["follow_up_days"]["mean"]
-        2.5
+        Follow-up leaves out the life events, so it is shorter than the span: 3 and 2 days.
+
+        >>> _follow_up_days(per_subject).to_list()
+        [3.0, 2.0]
 
         Only the first subject has a birth row, and one subject is below the floor of two:
 
@@ -2298,8 +2375,10 @@ def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[st
         The rate is computed per subject and then averaged: (9 / 3 + 19 / 2) / 2 = 6.25. A ratio
         of the averages, 15 / 6 = 2.5, describes neither subject:
 
-        >>> block["measurements_per_day"]
-        {'n': 2, 'mean': 6.25, 'std': 4.59619, 'quantiles': {}}
+        >>> _measurements_per_day(per_subject).to_list()
+        [3.0, 9.5]
+        >>> block["measurements_per_day"]["n"]
+        2
 
         A subject with no rate is left out of the distribution's ``n``. Here that leaves one
         subject, below the floor of two, so only the count is reported:

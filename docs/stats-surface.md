@@ -22,7 +22,7 @@ floor of 20 in place, and most of the keyed cells below would collapse into `<su
 
 ## The privacy contract
 
-Three rules, enforced structurally rather than by convention:
+Four rules, enforced structurally rather than by convention:
 
 1. **No code string is ever emitted.** Not at any suppression threshold, not under any flag. The
     vocabulary is represented only by digests and by aggregate distributions over it.
@@ -31,14 +31,26 @@ Three rules, enforced structurally rather than by convention:
     never written, only a `<suppressed>` rollup of how many were dropped and their pooled volume.
     The rollup deliberately omits a pooled subject count, since summing distinct-subject counts
     across keys would overstate the cohort.
-3. **No extremes.** There is no `min` or `max` anywhere in the document — not on `numeric_value`,
-    not on `time`. The subject with the longest record or the most extreme lab value is precisely
-    where re-identification starts; quantiles replace them, and quantiles are themselves suppressed
-    below `min_numeric_cell_size` observations. A quantile is also withheld whenever it would
-    depend on the smallest or largest value: near the tail of a small sample, linear interpolation
-    mixes in the extreme itself, and two such quantiles give it back exactly. So `p5` and `p95`
-    need 21 observations, `p1` and `p99` need 101, and smaller samples report only the quantiles
+3. **No extremes, and no thin tails.** There is no `min` or `max` anywhere in the document — not
+    on `numeric_value`, not on `time`. The subject with the longest record or the most extreme lab
+    value is precisely where re-identification starts; quantiles replace them, and quantiles are
+    themselves suppressed below `min_numeric_cell_size` observations. A quantile is also withheld
+    unless at least `min_numeric_cell_size` observations lie beyond it on each side. Near the tail
+    of a small sample, linear interpolation mixes in the extreme itself, and two such quantiles
+    give it back exactly; and even a quantile that misses the extreme can sit on a single
+    subject's value with only a handful beyond it (at 101 observations, `p99` *is* the
+    second-largest). With the default floor of 20, the median needs 41 observations, the quartiles
+    81, `p5` and `p95` 401, and `p1` and `p99` 2,001; smaller samples report only the quantiles
     further in.
+4. **No value can be differenced out.** If a baseline and its successor differ by one subject,
+    two full-precision means give that subject's value back:
+    `x = n_after * mean_after - n_before * mean_before`, and two standard deviations give back its
+    distance from the mean. So every `mean` and `std` is rounded to the smallest power of ten that
+    is at least `std / n`. Multiplied back up by `n`, that step is at least one standard
+    deviation, so the differenced value is no sharper than the population it came from; and it is
+    far below the standard error `std / sqrt(n)`, so no real shift is hidden. On a small sample the
+    rounding is visibly coarse, which is the point: over the six subjects of the examples below,
+    some means are reported to the nearest 10,000.
 
 ```python
 >>> import json
@@ -69,14 +81,14 @@ with all of a subject's static (null-time) rows counting as one event.
   "n_subjects_with_static": 6,
   "n_unique_codes": 11,
   "numeric": {
-    "mean": 113.994,
+    "mean": 114.0,
     "n_finite": 38,
     "n_infinite": 0,
     "n_nan": 0,
     "n_negative": 0,
     "n_present": 38,
     "n_zero": 0,
-    "std": 26.385
+    "std": 26.0
   },
   "quality": {
     "n_empty_code": 0,
@@ -201,9 +213,9 @@ one block that reports names and the one axis along which the vocabulary is part
     "n_measurements": 32,
     "n_subjects": 6,
     "numeric": {
-      "mean": 104.691,
+      "mean": 105.0,
       "n_finite": 32,
-      "std": 16.0519
+      "std": 16.0
     },
     "recognized": true
   }
@@ -432,7 +444,7 @@ thousand-shard dataset does not produce a thousand-line document.
 
 ```python
 >>> stats["per_subject"]["n_measurements"]
-{'n': 6, 'mean': 10.3333, 'std': 4.13118, 'quantiles': {'p25': 7.0, 'p50': 9.0, 'p75': 12.5}}
+{'n': 6, 'mean': 10.0, 'std': 4.0, 'quantiles': {'p25': 7.0, 'p50': 9.0, 'p75': 12.5}}
 >>> sorted(stats["per_subject"])
 ['age_years', 'follow_up_days', 'measurements_per_day', 'n_events', 'n_measurements',
  'n_unique_codes', 'span_days']
@@ -440,8 +452,10 @@ thousand-shard dataset does not produce a thousand-line document.
 ```
 
 Six subjects are too few for the tails, so only the quartiles and the median are reported: every
-other quantile would depend on the smallest or largest value (see
-[the privacy contract](#the-privacy-contract)).
+other quantile would depend on the smallest or largest value. This fixture is extracted with
+`min_numeric_cell_size=1`; at the default of 20 none of these quantiles would be reported, since
+the median alone needs 41 subjects. The mean and standard deviation are rounded to a step of 1,
+the smallest power of ten at least `std / n` (see [the privacy contract](#the-privacy-contract)).
 
 `span_days` runs from a subject's first timestamped row to their last, whatever the code, so it
 includes the birth row and is usually decades long. `follow_up_days` is the time the dataset
@@ -474,19 +488,20 @@ all. Such subjects are left out of the distribution rather than given an infinit
 subject, so the number left out is `n_measurements.n - measurements_per_day.n`. Quantiles are
 suppressed below `min_numeric_cell_size` of the counted subjects, as for every other distribution.
 
-On the fixture, the birth row alone stretches `span_days` to about 29 years:
+On the fixture, the birth row alone stretches `span_days` to decades. Over six subjects its mean is
+rounded to the nearest 10,000 days, which still shows the scale:
 
 ```python
 >>> stats["per_subject"]["span_days"]["mean"]
-10492.4
+10000.0
 >>> stats["per_subject"]["measurements_per_day"]
-{'n': 6, 'mean': 108.798, 'std': 70.658, 'quantiles': {'p25': 59.3581, 'p50': 95.5405,
+{'n': 6, 'mean': 100.0, 'std': 100.0, 'quantiles': {'p25': 59.3581, 'p50': 95.5405,
  'p75': 128.632}}
 
 ```
 
 Each subject's stay lasts a couple of hours, so the rates are around a hundred measurements per
-day. The ratio of averages, 10.3 / 10,492, would report about 0.001.
+day. The ratio of averages, about 10 / 10,000, would report about 0.001.
 
 A small worked example, where the values can be checked by hand:
 
@@ -508,7 +523,7 @@ A small worked example, where the values can be checked by hand:
 >>> with yaml_disk(spec) as d:
 ...     per_subject = extract_summary_stats(d, small)["per_subject"]
 >>> per_subject["measurements_per_day"]
-{'n': 2, 'mean': 8.75, 'std': 10.253, 'quantiles': {}}
+{'n': 2, 'mean': 10.0, 'std': 10.0, 'quantiles': {}}
 
 ```
 
@@ -518,9 +533,9 @@ A small worked example, where the values can be checked by hand:
 - Subject 3 has two rows, both at the same timestamp, so their span is zero and they have no rate.
 - Subject 4 has only a static row and a birth, so no rows are left and they have no rate.
 
-The mean of the two rates, (1.5 + 16) / 2 = 8.75, checks the arithmetic. The median is not
-reported: of two rates it would be their midpoint, which depends on both extreme values, so it is
-withheld like every other quantile that would.
+The mean of the two rates is (1.5 + 16) / 2 = 8.75; over two subjects it is reported to the nearest
+10\. The median is not reported: of two rates it would be their midpoint, which depends on both
+extreme values, so it is withheld like every other quantile that would.
 
 All four count toward `n_measurements`, but only two have a rate:
 
@@ -552,7 +567,7 @@ extracted before this field existed is version 1, and this build will not read i
 ...     read_summary_stats(fp)
 Traceback (most recent call last):
     ...
-ValueError: .../baseline.json has stats_schema_version 1; this build understands 2
+ValueError: .../baseline.json has stats_schema_version 1; this build understands 3
 
 ```
 
@@ -582,21 +597,21 @@ encounter.
 A subject whose counted rows share one timestamp has a follow-up of zero, and that zero is kept:
 it is a real, if short, observation. Only a subject with no counted rows at all is left out of
 `n`. On the worked example above, subjects 1, 2 and 3 have follow-ups of 2, 0.25 and 0 days, and
-subject 4 has none:
+subject 4 has none. Their mean, 0.75 days, is reported to the nearest day over three subjects (see
+[the privacy contract](#the-privacy-contract)):
 
 ```python
 >>> per_subject["follow_up_days"]["n"], per_subject["follow_up_days"]["mean"]
-(3, 0.75)
+(3, 1.0)
 
 ```
 
 On the fixture, every subject's stay lasts a couple of hours: the median follow-up is 0.075 days,
-about 1.8 hours, against a mean of about 29 years for `span_days`:
+about 1.8 hours, against decades for `span_days`:
 
 ```python
 >>> stats["per_subject"]["follow_up_days"]
-{'n': 6, 'mean': 0.0721624, 'std': 0.0175723, 'quantiles': {'p25': 0.063206, 'p50': 0.0747454,
- 'p75': 0.078559}}
+{'n': 6, 'mean': 0.07, 'std': 0.02, 'quantiles': {'p25': 0.063206, 'p50': 0.0747454, 'p75': 0.078559}}
 
 ```
 
@@ -623,11 +638,13 @@ there (eICU, SICdb, MIMIC-IV, Zigong), so an exact age above 90 is often not eve
 of 90 therefore means "90 or older".
 
 In the worked example above, subjects 1, 2 and 3 have a birth and counted rows; subject 4 has a
-birth but nothing to measure an age at:
+birth but nothing to measure an age at. With a floor of two, the median of three ages has only one
+beyond it on each side and is withheld, and over three subjects the mean of 40.19 years is
+reported to the nearest 10:
 
 ```python
 >>> per_subject["age_years"]
-{'n': 3, 'mean': 40.1936, 'std': 10.546, 'quantiles': {'p50': 40.0027}}
+{'n': 3, 'mean': 40.0, 'std': 10.0, 'quantiles': {}}
 
 ```
 
@@ -665,6 +682,6 @@ information.
 
 ```python
 >>> stats["config"]["min_cell_size"], stats["stats_schema_version"]
-(1, 2)
+(1, 3)
 
 ```
