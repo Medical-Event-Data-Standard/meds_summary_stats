@@ -57,6 +57,7 @@ extract_MEDS_cohort_stats /path/to/labels /path/to/meds -o stats.json --task-con
 compare_MEDS_cohort_stats baseline.json stats.json
 check_MEDS_cohort_stats cohort_stats/ --tasks-dir tasks/
 check_MEDS_cohort_against_dataset stats.json dataset.json
+check_MEDS_cohort_release task_a=labels_a/ task_b=labels_b/ --meds-dir meds/ --ledger ledger/ # before release
 ```
 
 ## A worked example
