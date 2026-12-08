@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
-from pathlib import Path
 
+from ..cli import add_report_arguments, emit_report
 from ..config import CohortConfig
 from .compare import compare_cohort_stats, load_cohort_policy
 from .demographics import load_demographics
@@ -105,8 +104,6 @@ def extract_main(argv: list[str] | None = None) -> int:
 
 def compare_main(argv: list[str] | None = None) -> int:
     """Compares two stats files; exits 1 when the policy says the comparison failed."""
-    from ..report import render_markdown, render_text
-
     parser = argparse.ArgumentParser(
         prog="compare_MEDS_cohort_stats",
         description="Compare a cohort stats file against a baseline under a tolerance policy.",
@@ -116,19 +113,12 @@ def compare_main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--policy", help="A policy file; without `extends` it is layered on the built-in cohort policy."
     )
-    parser.add_argument("--output", help="Write the machine-readable report here.")
-    parser.add_argument("--markdown", help="Write a markdown report here.")
-    parser.add_argument("--quiet", action="store_true", help="Do not print the text report.")
+    add_report_arguments(parser)
     args = parser.parse_args(argv)
 
     policy = load_cohort_policy(args.policy)
     report = compare_cohort_stats(read_cohort_stats(args.baseline), read_cohort_stats(args.current), policy)
-    if args.output:
-        Path(args.output).write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n")
-    if args.markdown:
-        Path(args.markdown).write_text(render_markdown(report) + "\n")
-    if not args.quiet:
-        print(render_text(report))
+    emit_report(report, args)
     return 1 if report.failed else 0
 
 
@@ -148,3 +138,30 @@ def check_main(argv: list[str] | None = None) -> int:
     n_bad = sum(not result.ok for result in results)
     print(f"{len(results) - n_bad} of {len(results)} stats files are fresh.")
     return 1 if n_bad else 0
+
+
+def against_dataset_main(argv: list[str] | None = None) -> int:
+    """Checks a cohort file against its dataset's file; exits 1 when they are inconsistent."""
+    from ..extract import read_summary_stats
+    from .consistency import DEFAULT_SHARE_TOLERANCE, check_cohort_against_dataset
+
+    parser = argparse.ArgumentParser(
+        prog="check_MEDS_cohort_against_dataset",
+        description="Check a cohort stats file against the dataset stats file of its dataset. Reads no data.",
+    )
+    parser.add_argument("cohort", help="The cohort stats JSON (extract_MEDS_cohort_stats).")
+    parser.add_argument("dataset", help="The dataset stats JSON (extract_MEDS_summary_stats).")
+    parser.add_argument(
+        "--share-tolerance",
+        type=float,
+        default=DEFAULT_SHARE_TOLERANCE,
+        help="How far a split's share of the cohort may be from its share of the dataset (default 0.05).",
+    )
+    add_report_arguments(parser)
+    args = parser.parse_args(argv)
+
+    report = check_cohort_against_dataset(
+        read_cohort_stats(args.cohort), read_summary_stats(args.dataset), args.share_tolerance
+    )
+    emit_report(report, args)
+    return 1 if report.failed else 0
