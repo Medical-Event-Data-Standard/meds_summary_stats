@@ -2349,6 +2349,15 @@ def read_summary_stats(path: str | Path) -> dict[str, Any]:
         ...     sorted(read_summary_stats(fp))
         ['counts', 'stats_schema_version']
 
+        A cohort document (``meds_summary_stats.cohort``) is refused, with a pointer to its reader:
+
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     fp = write_summary_stats({"kind": "cohort", "stats_schema_version": 2}, Path(tmp) / "c.json")
+        ...     read_summary_stats(fp)
+        Traceback (most recent call last):
+            ...
+        ValueError: .../c.json is a cohort stats document; read it with read_cohort_stats
+
         A file from a future format version is rejected rather than misread:
 
         >>> with tempfile.TemporaryDirectory() as tmp:

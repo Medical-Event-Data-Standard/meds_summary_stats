@@ -83,6 +83,11 @@ def validate_demographics(mapping: Mapping[str, Any]) -> Demographics:
         >>> validate_demographics({"sex": {"male": {"code": {"regex": "^SEX//(M|MALE)$"}}}})
         {'sex': {'male': CodeMatcher(codes=(), patterns=('^SEX//(M|MALE)$',))}}
 
+        So can an ACES ``any`` of literal codes:
+
+        >>> validate_demographics({"sex": {"F": {"any": ["G//F", "G//W"]}}})
+        {'sex': {'F': CodeMatcher(codes=('G//F', 'G//W'), patterns=())}}
+
         A literal code may assign only one category of an attribute:
 
         >>> validate_demographics({"sex": {"F": ["G//F", "G//X"], "M": ["G//X"]}})
@@ -96,6 +101,10 @@ def validate_demographics(mapping: Mapping[str, Any]) -> Demographics:
         Traceback (most recent call last):
             ...
         ValueError: demographics.sex: category name '<other>' is reserved
+        >>> validate_demographics(["sex"])
+        Traceback (most recent call last):
+            ...
+        ValueError: demographics must map attribute names to categories
         >>> validate_demographics({"sex": ["G//F"]})
         Traceback (most recent call last):
             ...
@@ -171,6 +180,11 @@ def assign_categories(subject_codes: pl.DataFrame, mapping: Demographics) -> pl.
         ... })
         >>> assign_categories(codes, mapping).sort("subject_id").rows()
         [(1, 'sex', 'female'), (2, 'sex', 'male'), (3, 'sex', '<other>')]
+
+        With no attributes mapped, nobody is assigned anything:
+
+        >>> assign_categories(codes, {}).rows()
+        []
     """
     schema = {"subject_id": subject_codes.schema["subject_id"], "attribute": pl.String, "category": pl.String}
     parts = [

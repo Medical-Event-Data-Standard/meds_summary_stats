@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from cohort_helpers import build_cohort
 
 from meds_summary_stats.cohort import compare_cohort_stats, extract_cohort_stats
@@ -77,3 +79,13 @@ def test_store_round_trip_through_the_cli(tmp_path, capsys):
     assert compare_main([str(written), str(current), "--markdown", str(report_md)]) == 1
     assert "task.config_sha256" in capsys.readouterr().out
     assert "task.config_sha256" in report_md.read_text()
+
+
+def test_cli_writes_the_machine_readable_report(tmp_path):
+    baseline, current = tmp_path / "baseline.json", tmp_path / "current.json"
+    labels, meds, _ = build_cohort(tmp_path / "a")
+    assert extract_main([str(labels), str(meds), "-o", str(baseline)]) == 0
+    assert extract_main([str(labels), str(meds), "-o", str(current)]) == 0
+    report = tmp_path / "report.json"
+    assert compare_main([str(baseline), str(current), "--output", str(report), "--quiet"]) == 0
+    assert json.loads(report.read_text())["status"] == "pass"

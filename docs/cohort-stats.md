@@ -195,8 +195,9 @@ needs to regenerate after a task is edited:
 
 ```yaml
   - name: Cohort stats are up to date with the task definitions
-    run: uvx --from meds_summary_stats check_MEDS_cohort_stats cohort_stats 
-      --tasks-dir src/MEDS_DEV/tasks
+    run: |
+      uvx --from meds_summary_stats check_MEDS_cohort_stats \
+        cohort_stats --tasks-dir src/MEDS_DEV/tasks
 ```
 
 ## Status

@@ -193,3 +193,56 @@ def test_cli_refuses_a_tiny_cohort(tmp_path, capsys):
     assert extract_main([str(labels), str(meds), "-o", str(out)]) == 2
     assert not out.exists()
     assert "min_cohort_size" in capsys.readouterr().err
+
+
+def test_a_single_label_file_is_read_like_a_directory_of_one(tmp_path):
+    labels, meds, _ = build_cohort(tmp_path, split_weights=(1.0, 0.0, 0.0))
+    (only,) = sorted(labels.rglob("*.parquet"))
+    assert (
+        extract_cohort_stats(only, meds, EXACT)["counts"]
+        == extract_cohort_stats(labels, meds, EXACT)["counts"]
+    )
+
+
+def test_unusable_labels_are_refused(cohort, tmp_path):
+    _, meds, _ = cohort
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(FileNotFoundError, match="No parquet label files"):
+        extract_cohort_stats(tmp_path / "empty", meds)
+    pl.DataFrame({"subject_id": [1], "prediction_time": [None]}).write_parquet(tmp_path / "no_label.parquet")
+    with pytest.raises(ValueError, match=r"lack required columns \['boolean_value'\]"):
+        extract_cohort_stats(tmp_path / "no_label.parquet", meds)
+
+
+def drop_subjects_from_data(meds, keep):
+    """Rewrites every data shard keeping only the rows of subjects for which ``keep`` is true."""
+    for shard in (meds / "data").rglob("*.parquet"):
+        pl.read_parquet(shard).filter(keep(pl.col("subject_id"))).write_parquet(shard)
+
+
+def test_subjects_without_rows_have_an_empty_history(cohort):
+    """A subject with no rows at all counts as a sample with no history, not a missing one.
+
+    Dropping every held-out subject also leaves the held-out shard with none of the cohort's subjects.
+    """
+    labels, meds, raw = cohort
+    held_out = raw.filter(pl.col("split") == "held_out")["subject_id"].unique()
+    drop_subjects_from_data(meds, lambda s: ~s.is_in(held_out.implode()))
+    stats = extract_cohort_stats(labels, meds, EXACT)
+    assert stats["history"]["per_sample"]["n_events"]["n"] == raw.height
+    assert stats["quality"]["n_samples_without_history"] == raw.filter(pl.col("split") == "held_out").height
+
+
+def test_no_rows_for_any_cohort_subject_reports_no_history_volume(cohort):
+    labels, meds, _ = cohort
+    drop_subjects_from_data(meds, lambda s: s < 0)
+    history = extract_cohort_stats(labels, meds, EXACT)["history"]
+    assert "per_sample" not in history and "n_measurements" not in history
+
+
+def test_cli_refuses_an_output_root_without_a_dataset_name(cohort, tmp_path, capsys):
+    labels, meds, _ = cohort
+    (meds / "metadata" / "dataset.json").write_text(json.dumps({"dataset_version": "1.0"}))
+    assert extract_main([str(labels), str(meds), "--output-root", str(tmp_path / "root")]) == 2
+    assert "needs dataset_name, dataset_version and a task name" in capsys.readouterr().err
+    assert not (tmp_path / "root").exists()
