@@ -26,11 +26,13 @@ Four rules, enforced structurally rather than by convention:
 
 1. **No code string is ever emitted.** Not at any suppression threshold, not under any flag. The
     vocabulary is represented only by digests and by aggregate distributions over it.
+
 2. **No cell is reported below the subject floor.** Split, calendar-year, and ontology-vocabulary
     entries backed by fewer than `min_cell_size` distinct subjects are dropped — the *key itself* is
     never written, only a `<suppressed>` rollup of how many were dropped and their pooled volume.
     The rollup deliberately omits a pooled subject count, since summing distinct-subject counts
     across keys would overstate the cohort.
+
 3. **No extremes, and no thin tails.** There is no `min` or `max` anywhere in the document — not
     on `numeric_value`, not on `time`. The subject with the longest record or the most extreme lab
     value is precisely where re-identification starts; quantiles replace them, and quantiles are
@@ -42,7 +44,8 @@ Four rules, enforced structurally rather than by convention:
     second-largest). With the default floor of 20, the median needs 41 observations, the quartiles
     81, `p5` and `p95` 401, and `p1` and `p99` 2,001; smaller samples report only the quantiles
     further in.
-4. **No value can be differenced out.** If a baseline and its successor differ by one subject,
+
+4. **No single subject's value can be differenced out of the moments.** If a baseline and its successor differ by one subject,
     two full-precision means give that subject's value back:
     `x = n_after * mean_after - n_before * mean_before`, and two standard deviations give back its
     distance from the mean. So every `mean` and `std` is rounded to the smallest power of ten that
@@ -51,6 +54,15 @@ Four rules, enforced structurally rather than by convention:
     far below the standard error `std / sqrt(n)`, so no real shift is hidden. On a small sample the
     rounding is visibly coarse, which is the point: over the six subjects of the examples below,
     some means are reported to the nearest 10,000.
+
+    This bounds differencing; it does not prevent it. The error of a differenced sum stays about one
+    standard deviation however many subjects differ, so when two documents differ by `k` subjects their
+    mean comes back to roughly `std / k`: one subject is protected, a group of a few is not. Quantiles
+    are not rounded for this purpose, so a subject added or removed moves each one towards the side
+    its value lies on. Exact counts difference exactly. A rule applied to one document cannot see the
+    others published alongside it (successive baselines, related cohorts), so a set of documents over
+    nearly the same subjects needs review before release; see risk 4.6 in
+    [`cohort-design.md`](cohort-design.md).
 
 ```python
 >>> import json
