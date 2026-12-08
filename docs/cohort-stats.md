@@ -179,6 +179,38 @@ Comparison uses the same engine, policy format and reports as dataset documents,
 and `--output` write reports. A cohort document carries `"kind": "cohort"`, and comparison refuses to
 compare it with a dataset document.
 
+## Checking a cohort against its dataset
+
+A cohort is a subset of a dataset, so its document and the dataset's document must agree on a few things
+whatever the task:
+
+```bash
+check_MEDS_cohort_against_dataset cohort.json dataset.json
+```
+
+| Check                                                                                              | Severity |
+| -------------------------------------------------------------------------------------------------- | -------- |
+| Same `dataset_name` and `dataset_version`                                                          | error    |
+| Same `etl_name`, `etl_version`, `meds_version`                                                     | warning  |
+| No more cohort subjects than dataset subjects, overall or per split                                | error    |
+| Every cohort split exists in the dataset; no `<unassigned>` subjects                               | error    |
+| Each split's share of the cohort within 5 points of its share of the dataset (`--share-tolerance`) | warning  |
+
+A mismatch usually means the labels were extracted from another build of the dataset or with another
+split file, or the cohort was filtered. Cohort counts are rounded, so a count may be up to half a rounding
+step above the exact dataset count without being a violation. The check reads only the two documents, so
+it discloses nothing they do not already publish.
+
+On the eICU demo, the cohort example in [`cohort-examples/eicu_demo/default.json`](cohort-examples/eicu_demo/default.json)
+(about 1,900 of the dataset's 2,174 subjects) passes all 12 checks against the dataset document of the same
+build.
+
+Age, history and sex are not compared. The dataset document measures age at the middle of each subject's
+record instead of at prediction time, and it has no sex, so those numbers are not comparable.
+Expectations that depend on the task, such as how large a share of the dataset a cohort should be, belong
+to the caller. In Python: `check_cohort_against_dataset(cohort, dataset)`, which returns a report in the
+format of `compare_summary_stats` (the dataset document is the baseline).
+
 ## Keeping stats files next to task definitions
 
 `--output-root` places a file at `<root>/<dataset_name>/<dataset_version>/<task name>.json`, so a new

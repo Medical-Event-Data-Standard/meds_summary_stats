@@ -48,6 +48,7 @@ baseline_MEDS_summary_stats = "meds_summary_stats.baseline:baseline_main"
 extract_MEDS_cohort_stats = "meds_summary_stats.cohort.cli:extract_main"
 compare_MEDS_cohort_stats = "meds_summary_stats.cohort.cli:compare_main"
 check_MEDS_cohort_stats = "meds_summary_stats.cohort.cli:check_main"
+check_MEDS_cohort_against_dataset = "meds_summary_stats.cohort.cli:against_dataset_main"
 
 [tool.pytest.ini_options] # Default pytest options
 addopts = [

@@ -56,6 +56,7 @@ outcome floor, secondary suppression). See [**`docs/cohort-stats.md`**](docs/coh
 extract_MEDS_cohort_stats /path/to/labels /path/to/meds -o stats.json --task-config task.yaml
 compare_MEDS_cohort_stats baseline.json stats.json
 check_MEDS_cohort_stats cohort_stats/ --tasks-dir tasks/
+check_MEDS_cohort_against_dataset stats.json dataset.json
 ```
 
 ## A worked example
