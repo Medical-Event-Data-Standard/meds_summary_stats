@@ -106,6 +106,12 @@ def _count(doc: Mapping[str, Any], path: tuple[str, ...]) -> None | Withheld | i
 def _share(
     numerator: None | Withheld | int, denominator: None | Withheld | int
 ) -> None | Withheld | Proportion:
+    """A share, withheld when either count is.
+
+    Examples:
+        >>> _share(1, 4), _share(WITHHELD, 4), _share(1, 0), _share(None, 4)
+        (Proportion(p=0.25), Withheld(), Withheld(), None)
+    """
     if numerator is None or denominator is None:
         return None
     if isinstance(numerator, Withheld) or isinstance(denominator, Withheld) or denominator <= 0:
@@ -444,6 +450,19 @@ def contrast_populations(
 
         >>> contrast_populations([dataset, cohort], reference=1).rows[2].cells[0].smd
         -0.312
+
+        >>> contrast_populations([])
+        Traceback (most recent call last):
+            ...
+        ValueError: Nothing to contrast: no documents.
+        >>> contrast_populations([dataset, cohort], labels=["one"])
+        Traceback (most recent call last):
+            ...
+        ValueError: 1 labels for 2 documents.
+        >>> contrast_populations([dataset, cohort], reference=2)
+        Traceback (most recent call last):
+            ...
+        ValueError: Reference 2 is not one of the 2 documents.
     """
     if not documents:
         raise ValueError("Nothing to contrast: no documents.")
