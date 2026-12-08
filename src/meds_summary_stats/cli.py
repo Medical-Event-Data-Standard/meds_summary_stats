@@ -216,6 +216,61 @@ def extract_main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def add_report_arguments(parser: argparse.ArgumentParser) -> None:
+    """Adds the report options every command that writes a ``ComparisonReport`` shares.
+
+    Examples:
+        >>> parser = argparse.ArgumentParser()
+        >>> add_report_arguments(parser)
+        >>> args = parser.parse_args(["-o", "r.json", "--markdown", "r.md", "--quiet"])
+        >>> args.output, args.markdown, args.quiet
+        (PosixPath('r.json'), PosixPath('r.md'), True)
+        >>> args = parser.parse_args([])
+        >>> args.output, args.markdown, args.quiet
+        (None, None, False)
+    """
+    parser.add_argument("-o", "--output", type=Path, default=None, help="Where to write the JSON report.")
+    parser.add_argument(
+        "--markdown", type=Path, default=None, help="Where to write a markdown report for a CI summary."
+    )
+    parser.add_argument("--quiet", action="store_true", help="Suppress the text report on stdout.")
+
+
+def emit_report(report: ComparisonReport, args: argparse.Namespace) -> str:
+    """Prints a report and writes the files ``add_report_arguments`` asked for.
+
+    Args:
+        report: The report.
+        args: Parsed arguments carrying ``output``, ``markdown`` and ``quiet``.
+
+    Returns:
+        The markdown rendering, for a caller that also publishes it elsewhere.
+
+    Examples:
+        >>> report = ComparisonReport.from_findings([], fail_on=Severity.ERROR, n_paths_checked=3)
+        >>> parser = argparse.ArgumentParser()
+        >>> add_report_arguments(parser)
+        >>> _ = emit_report(report, parser.parse_args([]))
+        PASS - 3 paths checked, 0 ignored, no findings.
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     out, md = Path(tmp) / "a" / "r.json", Path(tmp) / "b" / "r.md"
+        ...     args = parser.parse_args(["-o", str(out), "--markdown", str(md), "--quiet"])
+        ...     markdown = emit_report(report, args)
+        ...     print(json.loads(out.read_text())["status"], md.read_text() == markdown)
+        pass True
+    """
+    if not args.quiet:
+        print(render_text(report))
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n")
+    markdown = render_markdown(report)
+    if args.markdown is not None:
+        args.markdown.parent.mkdir(parents=True, exist_ok=True)
+        args.markdown.write_text(markdown)
+    return markdown
+
+
 def _compare_parser() -> argparse.ArgumentParser:
     """Build the argument parser for the compare command.
 
@@ -237,10 +292,6 @@ def _compare_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"YAML comparison policy, or the name of a built-in one ({', '.join(PRESETS)}).",
     )
-    parser.add_argument("-o", "--output", type=Path, default=None, help="Where to write the JSON report.")
-    parser.add_argument(
-        "--markdown", type=Path, default=None, help="Where to write a markdown report for a CI summary."
-    )
     parser.add_argument(
         "--fail-on",
         choices=("error", "warning", "never"),
@@ -256,7 +307,7 @@ def _compare_parser() -> argparse.ArgumentParser:
             "numeric findings to informational while keeping schema and vocabulary checks hard."
         ),
     )
-    parser.add_argument("--quiet", action="store_true", help="Suppress the text report on stdout.")
+    add_report_arguments(parser)
     return parser
 
 
@@ -392,15 +443,7 @@ def compare_main(argv: list[str] | None = None) -> int:
 
     report = compare_summary_stats(baseline, current, policy)
 
-    if not args.quiet:
-        print(render_text(report))
-    if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n")
-    markdown = render_markdown(report)
-    if args.markdown is not None:
-        args.markdown.parent.mkdir(parents=True, exist_ok=True)
-        args.markdown.write_text(markdown)
+    markdown = emit_report(report, args)
     if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary_path).open("a") as f:
             f.write(markdown)
