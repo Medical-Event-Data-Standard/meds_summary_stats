@@ -461,8 +461,27 @@ def _check_preconditions(baseline: dict[str, Any], current: dict[str, Any]) -> l
 
         >>> _check_preconditions({"stats_schema_version": 1}, {"stats_schema_version": 2})[0].message
         'stats format versions differ (1 -> 2); re-extract both with the same build'
+
+        A dataset document and a cohort document are never comparable:
+
+        >>> cohort = {"kind": "cohort", "stats_schema_version": 1}
+        >>> _check_preconditions({"stats_schema_version": 1}, cohort)[0].message
+        'document kinds differ (dataset -> cohort); they are not comparable'
     """
     findings: list[Finding] = []
+    # Dataset documents have no ``kind``; cohort documents say ``cohort``.
+    base_kind, curr_kind = baseline.get("kind", "dataset"), current.get("kind", "dataset")
+    if base_kind != curr_kind:
+        findings.append(
+            Finding(
+                path="kind",
+                severity=Severity.ERROR,
+                kind="precondition",
+                baseline=base_kind,
+                current=curr_kind,
+                message=f"document kinds differ ({base_kind} -> {curr_kind}); they are not comparable",
+            )
+        )
     if baseline.get("stats_schema_version") != current.get("stats_schema_version"):
         findings.append(
             Finding(

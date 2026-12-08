@@ -2371,6 +2371,8 @@ def read_summary_stats(path: str | Path) -> dict[str, Any]:
     stats = json.loads(path.read_text())
     if not isinstance(stats, dict) or "stats_schema_version" not in stats:
         raise ValueError(f"{path} is not a summary-stats document (no stats_schema_version field)")
+    if stats.get("kind") == "cohort":
+        raise ValueError(f"{path} is a cohort stats document; read it with read_cohort_stats")
     if stats["stats_schema_version"] != STATS_SCHEMA_VERSION:
         raise ValueError(
             f"{path} has stats_schema_version {stats['stats_schema_version']}; "

@@ -1,0 +1,211 @@
+# Cohort statistics
+
+Privacy-safe summary statistics over task cohorts in [MEDS](https://github.com/Medical-Event-Data-Standard/meds):
+a set of label files in the MEDS label schema (`subject_id`, `prediction_time`, `boolean_value`) plus the
+MEDS dataset it was extracted from. The labels can come from [ACES](https://github.com/justin13601/ACES) or
+from any other tool that writes that schema. This is the cohort counterpart of the dataset documents the
+rest of `meds_summary_stats` produces: the unit is a prediction sample in a task cohort instead of a
+dataset, and it lives in `meds_summary_stats.cohort`. It was developed as `meds_cohort_stats` (before that,
+`aces_cohort_stats`).
+
+> [!WARNING]
+> Under initial development. The output format is not stable, and it has only been run on synthetic
+> cohorts and on the open MIMIC-IV and eICU demos so far.
+
+## Three commands
+
+```bash
+# Reduce a cohort to a small, aggregated file.
+extract_MEDS_cohort_stats /path/to/labels /path/to/meds -o stats.json --task-config task.yaml
+
+# Diff two such files against a tolerance policy. Exit code 1 if it regressed.
+compare_MEDS_cohort_stats baseline.json stats.json
+
+# With no data access: which stored files were extracted with an outdated task definition?
+check_MEDS_cohort_stats cohort_stats/ --tasks-dir tasks/
+```
+
+All three are importable from `meds_summary_stats.cohort` (`extract_cohort_stats`,
+`compare_cohort_stats`, `check_freshness`). The extractor prints only the output path. It never
+prints or logs row-level data.
+
+```python
+from meds_summary_stats.cohort import extract_cohort_stats
+
+stats = extract_cohort_stats("/path/to/labels", "/path/to/meds")
+stats["splits"]["by_split"]["held_out"]
+# {'n_samples': 195, 'n_subjects': 90, 'n_positive': 20, 'prevalence': 0.1026}
+```
+
+## What it emits
+
+| Block               | Contents                                                                                            |
+| ------------------- | --------------------------------------------------------------------------------------------------- |
+| `counts`            | samples, subjects, positives, prevalence, subject-level prevalence                                  |
+| `splits.by_split`   | the same per split                                                                                  |
+| `age_at_prediction` | moments, quantiles, and a table by fixed age bin (`0-17`, `18-29`, by decade, `90+`)                |
+| `history`           | days from first event to prediction; measurements, events and distinct codes before each prediction |
+| `time.by_year`      | a table by prediction year, as recorded (shifted years on a date-shifted source)                    |
+| `demographics`      | a table by category for each mapped attribute; sex by default                                       |
+| `per_subject`       | samples per subject                                                                                 |
+| `quality`           | duplicate samples, null prediction times, predictions before birth or with no history               |
+| `dataset`, `task`   | dataset name and version, ETL and MEDS versions; task name and a sha256 of the task YAML            |
+| `layout`, `config`  | label columns and shard count; the thresholds the file was extracted with                           |
+
+Every table has samples, subjects, positives and prevalence per cell. A sample's history is its
+subject's rows at or before the prediction time, plus their static rows: nothing after the
+prediction is counted.
+
+### Demographics
+
+MEDS has no standard code for sex. By default sex is read with the predicates
+[MEDS-DEV](https://github.com/Medical-Event-Data-Standard/MEDS-DEV) tasks use,
+`^(GENDER|SEX)//(F|FEMALE|Female|female)$` and its male counterpart. To use other codes, or add
+attributes, pass a mapping whose categories are written like ACES predicates:
+
+```yaml
+# demographics.yaml
+sex:
+  female: [Gender/F]
+  male: {code: {regex: ^Gender/M}}
+```
+
+```bash
+extract_MEDS_cohort_stats /path/to/labels /path/to/meds -o stats.json --demographics demographics.yaml
+```
+
+Subjects with no mapped code, or with codes for two categories, are pooled under `<other>`. Only the
+names you chose appear in the output, never the codes or patterns. `--no-demographics` turns the
+block off.
+
+## The privacy contract
+
+1. **Floors count subjects, not samples.** A subject can contribute many prediction samples.
+2. **No small cells or counts.** A cell with fewer than `min_cell_size` subjects (default 20) is
+    dropped; only a `<suppressed>` rollup says how many were. A single count outside a table, such as
+    a quality counter, is withheld when it is between 1 and 19, and named in a `<suppressed>` list.
+3. **No small or one-sided outcomes.** Positives and prevalence are reported for a cell only when at
+    least `min_outcome_cell_size` subjects (default 20) have a positive sample and as many have a
+    negative one. That also withholds 0% and 100% prevalence, even at a floor of 1; only
+    `min_outcome_cell_size` 0 turns the rule off.
+4. **No recovery by subtraction.** Totals are published, so hiding continues with the next-smallest
+    cell until the hidden cells number at least two and together clear the floor.
+5. **Rounded counts.** Every count of samples or subjects is rounded to a multiple of `round_counts`
+    (default 5) and prevalence is the ratio of rounded counts, so related cohorts and successive
+    versions of a file cannot be subtracted to isolate a few subjects.
+6. **No extremes.** No minimum or maximum; quantiles need `min_numeric_cell_size` observations
+    beyond them on each side, means are rounded to at least `std / n`, and ages are top-coded at 90.
+7. **No identifiers or digests of them.** No subject ID, no timestamp, no code string, no hash over
+    rows. The task config is recorded as a sha256 only, since its predicates name dataset codes.
+8. **No tiny cohorts.** Fewer than `min_cohort_size` subjects (default 20) and nothing is emitted.
+
+This is statistical disclosure control. It is not differential privacy or a HIPAA expert
+determination, and each data source's use agreement still decides what may be published.
+[`cohort-design.md`](cohort-design.md) has the full risk assessment.
+
+### Example: the eICU demo, with and without the protections
+
+The cohort of the [MEDS-DEV](https://github.com/Medical-Event-Data-Standard/MEDS-DEV) task
+`mortality/in_hospital/first_24h_of_icu` on the open-access
+[eICU-CRD demo](https://physionet.org/content/eicu-crd-demo/2.0.1/) (about 1,900 subjects), extracted twice
+from the same labels: once with the defaults, and once with the floors and the rounding turned off:
+
+```bash
+extract_MEDS_cohort_stats labels/ meds/ -o unprotected.json --task-config task.yaml \
+	--min-cell-size 1 --min-outcome-cell-size 0 --min-numeric-cell-size 1 --min-cohort-size 1 --round-counts 1
+```
+
+The two outputs are in [`cohort-examples/eicu_demo`](cohort-examples/eicu_demo):
+[`default.json`](cohort-examples/eicu_demo/default.json) and
+[`unprotected.json`](cohort-examples/eicu_demo/unprotected.json). Each records the thresholds it was extracted
+with in its `config` block. The second one can be shown because the demo is open data. Never publish such a
+file from a dataset with access restrictions.
+
+| Field                            | Defaults                           | Floors and rounding off            |
+| -------------------------------- | ---------------------------------- | ---------------------------------- |
+| `counts`: samples / subjects     | 2205 / 1920                        | 2206 / 1919                        |
+| `counts`: positives, prevalence  | 160, 0.0724                        | 158, 0.0716                        |
+| `splits`: `train`                | 1755 / 1535, 130 positives, 0.0739 | 1757 / 1534, 128 positives, 0.0729 |
+| `splits`: `held_out`             | 215 / 185, outcome suppressed      | 216 / 185, 11 positives, 0.0509    |
+| `splits`: `tuning`               | 235 / 200, outcome suppressed      | 233 / 200, 19 positives, 0.0815    |
+| `time`: 2014                     | 1065 / 930, 80 positives, 0.0751   | 1064 / 929, 79 positives, 0.0742   |
+| `age`: `30-39`                   | 140 / 125, outcome suppressed      | 142 / 127, 2 positives, 0.0141     |
+| `age`: `50-59`                   | 350 / 315, outcome suppressed      | 348 / 313, 17 positives, 0.0489    |
+| `age`: `70-79`                   | 525 / 445, 45 positives, 0.0865    | 524 / 445, 47 positives, 0.0897    |
+| `age`: `0-17`                    | suppressed                         | 2 / 2, 0 positives, 0.0            |
+| `age`: `18-29`                   | 120 / 115, outcome suppressed      | 120 / 115, 1 positive, 0.0083      |
+| `age`: `90+`                     | suppressed                         | 90 / 82, 15 positives, 0.1667      |
+| `sex`: `male`                    | 1310 / 1145, 85 positives, 0.0649  | 1310 / 1146, 86 positives, 0.0656  |
+| `sex`: `female`                  | suppressed                         | 895 / 772, 71 positives, 0.0793    |
+| `sex`: `<other>`                 | suppressed                         | 1 / 1, 1 positive, 1.0             |
+| Quantiles (age, history, volume) | p5, p25, p50, p75, p95             | also p1 and p99                    |
+| `quality`: samples without birth | withheld (between 1 and 19)        | 3                                  |
+
+Cells are samples / subjects. What the protections did (numbers refer to the contract above):
+
+- **Rounding (5).** Every count is a multiple of 5 and prevalence is the ratio of the rounded counts, so the
+    headline prevalence moves from 0.0716 to 0.0724. The comparison policy below is far wider than that.
+- **Small cells and counts (2).** The 2 subjects under 18 and the 1 subject with no mapped sex are
+    dropped, and so is the count of samples with no birth date (3), which is named under
+    `quality.<suppressed>` instead.
+- **No recovery by subtraction (4).** Hiding one cell is not enough when totals are published, so the
+    next-smallest cell is hidden with it. That removes `90+` (82 subjects) and `female` (772 subjects).
+- **Small outcomes (3).** Positives and prevalence need 20 subjects with a positive sample and 20 with a
+    negative one. `held_out` (9 subjects with a positive sample), `tuning` (17) and every age bin under 60
+    (at most 17) fall short, so among the splits only `train` reports its outcome. This is the main cost of
+    the protections on a cohort of this size: with a 7% outcome, a cell needs roughly 300 subjects before
+    its prevalence can be shown.
+- **Tails (6).** p1 and p99 need 20 observations beyond them on each side, which 2,206 samples do not give.
+
+With the floors off, every cell reports its outcome, whether that is 0, 1 or anything between: the one
+subject with no mapped sex has a prevalence of 1.0, which is that person's label. The outcome floor is
+turned off with 0, not 1: at 1 an outcome that is all negative or all positive is still withheld, and the
+next-smallest cell with it. Two protections have no switch: ages are top-coded at 90, and no minimum or
+maximum is written.
+
+## Comparing
+
+Comparison uses the same engine, policy format and reports as dataset documents, with the built-in
+`cohort` policy ([`policies/cohort.yaml`](../src/meds_summary_stats/policies/cohort.yaml)):
+
+- Any movement is reported. Subject and sample counts fail at 1%, prevalence at 1 point (2 points
+    inside a table), everything else at 5%.
+- A different task definition (`task.config_sha256`) or dataset name always fails.
+- A cell crossing a suppression floor is a warning.
+- A different `dataset.dataset_version` relaxes numeric findings to informational: a new release is
+    expected to move the cohort.
+
+`--policy overrides.yaml` layers rules on top (a file without `extends` extends `cohort`); `--markdown`
+and `--output` write reports. A cohort document carries `"kind": "cohort"`, and comparison refuses to
+compare it with a dataset document.
+
+## Keeping stats files next to task definitions
+
+`--output-root` places a file at `<root>/<dataset_name>/<dataset_version>/<task name>.json`, so a new
+dataset version adds files instead of overwriting them:
+
+```bash
+extract_MEDS_cohort_stats labels/ meds/ --output-root cohort_stats \
+	--task-config tasks/mortality/in_icu/first_24h.yaml --task-name mortality/in_icu/first_24h
+```
+
+`check_MEDS_cohort_stats` then compares each file's recorded task digest with the task YAML in the
+repository. It reads no data, so it can run in public CI and flag the files someone with data access
+needs to regenerate after a task is edited:
+
+```yaml
+  - name: Cohort stats are up to date with the task definitions
+    run: uvx --from meds_summary_stats check_MEDS_cohort_stats cohort_stats 
+      --tasks-dir src/MEDS_DEV/tasks
+```
+
+## Status
+
+Not yet done: a run on a full dataset (so far only synthetic cohorts and the open MIMIC-IV and eICU demos),
+and merging the three passes the extractor makes over the data shards with the dataset extractor's chunked
+scan. Not computed for cohorts: numeric value moments, code concentration, ontology coverage, and
+vocabulary digests.
+
+The cohort rules (rounded counts, the outcome floor, small single counts, secondary suppression) apply to
+cohort documents only. Whether dataset documents should adopt them is a separate decision, since it would
+change every dataset document and every committed ETL baseline.

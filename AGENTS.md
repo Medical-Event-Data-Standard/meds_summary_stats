@@ -68,6 +68,14 @@ Four invariants hold everywhere in `extract.py`, and each is covered by a hypoth
     that subject's value back from their means. Round every new mean and standard deviation with
     `round_moments` (or emit it through `distribution`), never with `round_sig` alone.
 
+Cohort documents (`meds_summary_stats.cohort`) keep all four and add their own rules, in the cohort
+section of `privacy.py`: every count is rounded (`round_count`), an outcome needs `min_outcome_cell_size`
+subjects on each side (`outcome_reportable`), a single count from 1 to `min_cell_size - 1` is withheld
+(`small_counts`), and hiding continues until the hidden cells cannot be recovered from the published totals
+(`with_secondary`). They are covered by `tests/cohort/test_cohort_privacy_properties.py`. A change to the
+meaning of a cohort field bumps `COHORT_STATS_SCHEMA_VERSION` in `cohort/extract.py`, not
+`STATS_SCHEMA_VERSION`.
+
 Parent codes from `metadata/codes.parquet` are the one exception: they name published external
 terminologies, so vocabulary names are safe to emit. Their *statistics* are still suppressed.
 

@@ -541,7 +541,7 @@ class ComparePolicy:
             Traceback (most recent call last):
                 ...
             ValueError: Unknown policy 'extends: etl_regression'; expected 'default', 'none' or one of
-            ['etl-regression']
+            ['cohort', 'etl-regression']
         """
         known = {"extends", "rules", "on_added_key", "on_removed_key", "on_dataset_version_change", "fail_on"}
         if unknown := sorted(set(raw) - known):
@@ -602,7 +602,7 @@ class ComparePolicy:
             Traceback (most recent call last):
                 ...
             FileNotFoundError: No policy file at no/such/policy.yaml, and it is not the name of a built-in
-            policy (['etl-regression'])
+            policy (['cohort', 'etl-regression'])
         """
         if str(spec) in PRESETS and not Path(spec).exists():
             return cls.from_dict({"extends": str(spec)})
@@ -620,7 +620,9 @@ class ComparePolicy:
 #:   the same pinned source release. The dataset's content (counts, the code vocabulary, metadata
 #:   coverage, splits) must not move at all, byte-level digests only warn, and provenance that changes
 #:   on every run is ignored. ``baseline_MEDS_summary_stats`` uses it by default.
-PRESETS: tuple[str, ...] = ("etl-regression",)
+#: * ``cohort``: for cohort documents (``meds_summary_stats.cohort``). It replaces the default rules rather
+#:   than extending them; ``compare_MEDS_cohort_stats`` uses it by default.
+PRESETS: tuple[str, ...] = ("cohort", "etl-regression")
 
 
 def _preset_dict(name: str) -> dict[str, Any]:
