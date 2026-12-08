@@ -58,15 +58,15 @@ Four invariants hold everywhere in `extract.py`, and each is covered by a hypoth
     sanctioned grouping axis, because those groups are declared rather than inferred.
     `tests/test_integration.py::test_the_slash_slash_convention_is_never_interpreted` guards this.
 2. **No keyed cell below `min_cell_size` distinct subjects.** Route new keyed blocks through
-    `_suppress_keyed` rather than filtering by hand.
+    `suppress_keyed` rather than filtering by hand.
 3. **No `min` or `max`, anywhere, and no quantile with fewer than `min_numeric_cell_size`
     values beyond it.** Use quantiles. This is not negotiable for a new statistic. Choose which
-    quantiles to emit with `_reportable_quantiles`: near the tail of a small sample, linear
+    quantiles to emit with `reportable_quantiles`: near the tail of a small sample, linear
     interpolation mixes in the extreme itself, and a tail quantile can sit on one subject's value
     with only a handful beyond it, so a hand-rolled quantile can leak the `max` or close to it.
 4. **No `mean` or `std` finer than `std / n`.** Two baselines that differ by one subject give
     that subject's value back from their means. Round every new mean and standard deviation with
-    `_round_moments` (or emit it through `_distribution`), never with `_round_sig` alone.
+    `round_moments` (or emit it through `distribution`), never with `round_sig` alone.
 
 Parent codes from `metadata/codes.parquet` are the one exception: they name published external
 terminologies, so vocabulary names are safe to emit. Their *statistics* are still suppressed.
