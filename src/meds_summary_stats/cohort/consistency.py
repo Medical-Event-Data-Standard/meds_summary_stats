@@ -270,20 +270,9 @@ def check_cohort_against_dataset(
                     )
                 )
 
-    findings.sort(key=lambda f: (-f.severity._rank, f.path))
-    if any(f.severity is Severity.ERROR for f in findings):
-        status = "fail"
-    elif findings:
-        status = "warn"
-    else:
-        status = "pass"
-    return ComparisonReport(
-        status=status,
-        failed=status == "fail",
-        fail_on=str(Severity.ERROR),
-        findings=tuple(findings),
+    return ComparisonReport.from_findings(
+        findings,
+        fail_on=Severity.ERROR,
         n_paths_checked=n_checked,
-        n_paths_ignored=0,
         dataset_version_changed=version_changed,
-        relaxed=False,
     )

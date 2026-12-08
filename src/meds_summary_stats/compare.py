@@ -648,6 +648,77 @@ class ComparisonReport:
             "findings": [f.to_dict() for f in self.findings],
         }
 
+    @classmethod
+    def from_findings(
+        cls,
+        findings: list[Finding],
+        *,
+        fail_on: Severity | None,
+        n_paths_checked: int,
+        n_paths_ignored: int = 0,
+        dataset_version_changed: bool = False,
+        relaxed: bool = False,
+    ) -> ComparisonReport:
+        """Builds a report from its findings: orders them, and derives ``status`` and ``failed``.
+
+        Every check that reports in this format builds its report here, so all of them sort, grade
+        and apply ``fail_on`` the same way.
+
+        Args:
+            findings: The findings, in any order.
+            fail_on: The least severity that fails the run, or ``None`` for never.
+            n_paths_checked: How many paths were compared.
+            n_paths_ignored: How many were skipped.
+            dataset_version_changed: Whether the documents describe different dataset versions.
+            relaxed: Whether findings were downgraded because of that change.
+
+        Examples:
+            >>> findings = [Finding(path="b", severity=Severity.WARNING, kind="exact"),
+            ...             Finding(path="z", severity=Severity.INFO, kind="exact"),
+            ...             Finding(path="a", severity=Severity.WARNING, kind="exact"),
+            ...             Finding(path="c", severity=Severity.ERROR, kind="exact")]
+            >>> report = ComparisonReport.from_findings(findings, fail_on=Severity.ERROR, n_paths_checked=4)
+            >>> report.status, report.failed, report.fail_on, [f.path for f in report.findings]
+            ('fail', True, 'error', ['c', 'a', 'b', 'z'])
+
+            ``status`` describes the findings; ``failed`` applies ``fail_on``. Info findings alone
+            are a pass:
+
+            >>> warn = ComparisonReport.from_findings(findings[:2], fail_on=Severity.ERROR, n_paths_checked=2)
+            >>> warn.status, warn.failed
+            ('warn', False)
+            >>> strict = ComparisonReport.from_findings(findings[:2], fail_on=Severity.WARNING,
+            ...                                         n_paths_checked=2)
+            >>> strict.status, strict.failed
+            ('warn', True)
+            >>> never = ComparisonReport.from_findings(findings, fail_on=None, n_paths_checked=4)
+            >>> never.status, never.failed, never.fail_on
+            ('fail', False, 'never')
+            >>> info = ComparisonReport.from_findings(findings[1:2], fail_on=Severity.INFO, n_paths_checked=1)
+            >>> info.status, info.failed
+            ('pass', True)
+            >>> ComparisonReport.from_findings([], fail_on=Severity.INFO, n_paths_checked=0).failed
+            False
+        """
+        ordered = tuple(sorted(findings, key=lambda f: (-f.severity._rank, f.path)))
+        if any(f.severity is Severity.ERROR for f in ordered):
+            status = "fail"
+        elif any(f.severity is Severity.WARNING for f in ordered):
+            status = "warn"
+        else:
+            status = "pass"
+        worst = max((f.severity for f in ordered), default=Severity.INFO)
+        return cls(
+            status=status,
+            failed=bool(ordered) and fail_on is not None and worst >= fail_on,
+            fail_on="never" if fail_on is None else str(fail_on),
+            findings=ordered,
+            n_paths_checked=n_paths_checked,
+            n_paths_ignored=n_paths_ignored,
+            dataset_version_changed=dataset_version_changed,
+            relaxed=relaxed,
+        )
+
 
 def compare_summary_stats(
     baseline: dict[str, Any],
@@ -813,20 +884,9 @@ def compare_summary_stats(
             finding = dataclasses.replace(finding, severity=Severity.INFO)
         findings.append(finding)
 
-    findings.sort(key=lambda f: (-f.severity._rank, f.path))
-    worst = max((f.severity for f in findings), default=Severity.INFO)
-    if any(f.severity is Severity.ERROR for f in findings):
-        status = "fail"
-    elif any(f.severity is Severity.WARNING for f in findings):
-        status = "warn"
-    else:
-        status = "pass"
-
-    return ComparisonReport(
-        status=status,
-        failed=bool(findings) and policy.fail_on is not None and worst >= policy.fail_on,
-        fail_on="never" if policy.fail_on is None else str(policy.fail_on),
-        findings=tuple(findings),
+    return ComparisonReport.from_findings(
+        findings,
+        fail_on=policy.fail_on,
         n_paths_checked=n_checked,
         n_paths_ignored=n_ignored,
         dataset_version_changed=dataset_version_changed,
