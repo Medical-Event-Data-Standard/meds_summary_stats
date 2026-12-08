@@ -17,13 +17,13 @@ import datetime
 import itertools
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import meds
 import polars as pl
 
 from . import __version__
-from .config import NO_VOCABULARY, ExtractConfig
+from .config import NO_VOCABULARY, CohortConfig, ExtractConfig
 from .digests import combine_digests, digest, file_digest, format_moment, ordered_by
 from .ontology import is_recognized, key_expr, recognized_expr, vocabulary_expr
 from .privacy import (
@@ -34,6 +34,9 @@ from .privacy import (
     round_sig,
     suppress_keyed,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 #: Version of the emitted stats document format.
 #:
@@ -921,6 +924,38 @@ def _plan_chunks(shards: list[Path], available: set[str], max_rows: int | None) 
     return chunks
 
 
+def _per_subject_query(base: pl.LazyFrame) -> pl.LazyFrame:
+    """One row per subject: the inputs to ``per_subject``, ``counts`` and ``splits``.
+
+    Shared by the dataset document and by cohort documents (see :func:`subject_profile`), so a
+    cohort's per-subject measures are computed exactly as the dataset's are.
+
+    Args:
+        base: The normalized four-column frame, or any subset of its subjects.
+
+    Returns:
+        A lazy frame with one row per subject.
+    """
+    observed = _observed()
+    observed_time = pl.when(observed).then(pl.col("time"))
+    return base.group_by("subject_id").agg(
+        n_measurements=pl.len(),
+        n_events=pl.col("time").n_unique(),
+        n_unique_codes=pl.col("code").n_unique(),
+        n_static=pl.col("time").is_null().sum(),
+        t_min=pl.col("time").min(),
+        t_max=pl.col("time").max(),
+        has_birth=(pl.col("code") == meds.birth_code).any(),
+        has_death=(pl.col("code") == meds.death_code).any(),
+        # The inputs to `per_subject.measurements_per_day`, `follow_up_days` and `age_years`;
+        # see `_measurements_per_day`, `_follow_up_days` and `_age_years`.
+        n_observed=observed.sum(),
+        t_observed_min=observed_time.min(),
+        t_observed_max=observed_time.max(),
+        t_birth=pl.when(pl.col("code") == meds.birth_code).then(pl.col("time")).min(),
+    )
+
+
 def _chunk_aggregates(base: pl.LazyFrame, vocab: pl.DataFrame | None) -> dict[str, pl.DataFrame]:
     """Collect every combinable aggregate over one chunk, in a single batch.
 
@@ -936,8 +971,6 @@ def _chunk_aggregates(base: pl.LazyFrame, vocab: pl.DataFrame | None) -> dict[st
     """
     nv = pl.col("numeric_value")
     finite = _finite_numeric()
-    observed = _observed()
-    observed_time = pl.when(observed).then(pl.col("time"))
 
     queries: dict[str, pl.LazyFrame] = {
         "overall": base.select(
@@ -957,22 +990,7 @@ def _chunk_aggregates(base: pl.LazyFrame, vocab: pl.DataFrame | None) -> dict[st
             numeric_mean=finite.mean(),
             numeric_std=finite.std(),
         ),
-        "per_subject": base.group_by("subject_id").agg(
-            n_measurements=pl.len(),
-            n_events=pl.col("time").n_unique(),
-            n_unique_codes=pl.col("code").n_unique(),
-            n_static=pl.col("time").is_null().sum(),
-            t_min=pl.col("time").min(),
-            t_max=pl.col("time").max(),
-            has_birth=(pl.col("code") == meds.birth_code).any(),
-            has_death=(pl.col("code") == meds.death_code).any(),
-            # The inputs to `per_subject.measurements_per_day`, `follow_up_days` and `age_years`;
-            # see `_measurements_per_day`, `_follow_up_days` and `_age_years`.
-            n_observed=observed.sum(),
-            t_observed_min=observed_time.min(),
-            t_observed_max=observed_time.max(),
-            t_birth=pl.when(pl.col("code") == meds.birth_code).then(pl.col("time")).min(),
-        ),
+        "per_subject": _per_subject_query(base),
         "per_code": base.group_by("code").agg(
             n_measurements=pl.len(),
             n_subjects=pl.col("subject_id").n_unique(),
@@ -2020,7 +2038,24 @@ def _age_years(per_subject: pl.DataFrame) -> pl.Series:
     return per_subject.select(age.alias("age_years")).to_series()
 
 
-def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[str, Any]:
+#: The measures of the ``per_subject`` block, in the order they are reported. Cohort documents report the
+#: same measures over the cohort's subjects (see :func:`subject_profile`).
+PER_SUBJECT_MEASURES = (
+    "n_measurements",
+    "n_events",
+    "n_unique_codes",
+    "span_days",
+    "follow_up_days",
+    "age_years",
+    "measurements_per_day",
+)
+
+
+def _per_subject_block(
+    per_subject: pl.DataFrame,
+    cfg: ExtractConfig | CohortConfig,
+    summarize: Callable[[pl.Series, Any], dict[str, Any]] = distribution,
+) -> dict[str, Any]:
     """Summarize the per-subject distributions.
 
     Reported as distributions, never as extremes: the subject with the most measurements, or the
@@ -2075,15 +2110,69 @@ def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[st
         {'n': 1, 'suppressed': True}
     """
     span_days = (per_subject["t_max"] - per_subject["t_min"]).dt.total_seconds().cast(pl.Float64) / 86400.0
-    return {
-        "n_measurements": distribution(per_subject["n_measurements"].cast(pl.Float64), cfg),
-        "n_events": distribution(per_subject["n_events"].cast(pl.Float64), cfg),
-        "n_unique_codes": distribution(per_subject["n_unique_codes"].cast(pl.Float64), cfg),
-        "span_days": distribution(span_days, cfg),
-        "follow_up_days": distribution(_follow_up_days(per_subject), cfg),
-        "age_years": distribution(_age_years(per_subject), cfg),
-        "measurements_per_day": distribution(_measurements_per_day(per_subject), cfg),
+    values = {
+        "n_measurements": per_subject["n_measurements"].cast(pl.Float64),
+        "n_events": per_subject["n_events"].cast(pl.Float64),
+        "n_unique_codes": per_subject["n_unique_codes"].cast(pl.Float64),
+        "span_days": span_days,
+        "follow_up_days": _follow_up_days(per_subject),
+        "age_years": _age_years(per_subject),
+        "measurements_per_day": _measurements_per_day(per_subject),
     }
+    return {name: summarize(values[name], cfg) for name in PER_SUBJECT_MEASURES}
+
+
+def subject_profile(meds_dir: str | Path, subject_ids: pl.Series) -> tuple[pl.DataFrame, int] | None:
+    """The per-subject aggregate of the dataset document, for some of its subjects only.
+
+    This is how a cohort document gets the dataset document's ``per_subject`` measures: the same
+    query over the same normalized frame, restricted to the cohort. The data is scanned once; both
+    results are collected from that scan.
+
+    Args:
+        meds_dir: The MEDS dataset root.
+        subject_ids: The subjects to profile. Subjects with no rows get no row.
+
+    Returns:
+        The per-subject frame (one row per profiled subject that has data) and the number of subjects
+        in the whole dataset, or ``None`` when the root has no data shards.
+
+    Examples:
+        >>> shards = sorted((simple_static_MEDS / "data").rglob("*.parquet"))
+        >>> ids = pl.concat([pl.read_parquet(fp, columns=["subject_id"]) for fp in shards])["subject_id"]
+        >>> profile, n_dataset = subject_profile(simple_static_MEDS, ids.unique().sort().head(2))
+        >>> profile.height, n_dataset == ids.n_unique()
+        (2, True)
+
+        Over every subject, it gives back the dataset document's own ``per_subject`` block:
+
+        >>> everyone, _ = subject_profile(simple_static_MEDS, ids)
+        >>> cfg = ExtractConfig(min_numeric_cell_size=1)
+        >>> _per_subject_block(everyone, cfg) == extract_summary_stats(simple_static_MEDS, cfg)["per_subject"]
+        True
+
+        A root with no data shards has nothing to profile:
+
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     print(subject_profile(d, pl.Series([1])))
+        None
+    """
+    meds_dir = Path(meds_dir)
+    try:
+        shards = _shard_paths(meds_dir)
+    except NotAMEDSDatasetError:
+        return None
+    available = {name for shard in shards for name in pl.scan_parquet(shard).collect_schema()}
+    base = _base_frame(shards, available)
+    wanted = pl.LazyFrame({"subject_id": subject_ids.cast(pl.Int64).unique()})
+    profile, n_subjects = pl.collect_all(
+        [
+            _per_subject_query(base.join(wanted, on="subject_id", how="semi")),
+            base.select(pl.col("subject_id").n_unique()),
+        ],
+        engine="streaming",
+    )
+    return profile, int(n_subjects.item())
 
 
 def _time_block(

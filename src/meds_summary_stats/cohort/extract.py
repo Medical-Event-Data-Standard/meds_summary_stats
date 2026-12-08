@@ -15,8 +15,14 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 
 from .. import __version__
-from ..config import OTHER, UNASSIGNED, CohortConfig
-from ..extract import AGE_TOP_CODE_YEARS, _read_dataset_metadata
+from ..config import OTHER, SUPPRESSED, UNASSIGNED, CohortConfig
+from ..extract import (
+    AGE_TOP_CODE_YEARS,
+    PER_SUBJECT_MEASURES,
+    _per_subject_block,
+    _read_dataset_metadata,
+    subject_profile,
+)
 from ..privacy import (
     keyed_outcome_cells,
     outcome_cell,
@@ -336,6 +342,36 @@ def _temporal_blocks(
     return age, history, quality
 
 
+#: The ``counts`` field that, with ``PER_SUBJECT_MEASURES``, mirrors the dataset document.
+DEATH_COUNT = "n_subjects_with_death"
+
+
+def _dataset_measures(
+    df: pl.DataFrame, meds_dir: Path, cfg: CohortConfig
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """The dataset document's ``per_subject`` measures and death count, over the cohort's subjects.
+
+    They are computed by the dataset extractor's own query (``extract.subject_profile``), so a cohort
+    and its dataset are described with the same definitions and can be set side by side.
+
+    Both are withheld when the dataset has between 1 and ``min_cell_size - 1`` subjects outside the
+    cohort: the dataset document publishes the same measures over every subject, so subtracting the
+    cohort's from it would describe that handful of people.
+
+    Returns:
+        The measures (empty without data shards) and the death count to report (empty when there is
+        none to report; a withheld count is ``-1``).
+    """
+    result = subject_profile(meds_dir, df["subject_id"])
+    if result is None:
+        return {}, {}
+    profile, n_dataset = result
+    if 0 < n_dataset - profile.height < cfg.min_cell_size:
+        return {name: {"suppressed": True} for name in PER_SUBJECT_MEASURES}, {DEATH_COUNT: -1}
+    measures = _per_subject_block(profile, cfg, rounded_distribution)
+    return measures, {DEATH_COUNT: int(profile["has_death"].fill_null(False).sum())}
+
+
 def _provenance(
     meds_dir: Path, dataset_version: str | None, task_config: Path | None, task_name: str | None
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -463,7 +499,19 @@ def extract_cohort_stats(
         with_positive = round_count(whole["n_subjects_with_positive"], cfg.round_counts)
         counts["n_subjects_with_positive"] = with_positive
         counts["subject_prevalence"] = round(with_positive / counts["n_subjects"], 4)
-    counts.update(small_counts({"n_null_labels": df["boolean_value"].null_count()}, cfg))
+    measures, deaths = _dataset_measures(df, meds_dir, cfg)
+    withheld = [name for name, value in deaths.items() if value < 0]
+    counts.update(
+        small_counts(
+            {
+                "n_null_labels": df["boolean_value"].null_count(),
+                **{name: value for name, value in deaths.items() if value >= 0},
+            },
+            cfg,
+        )
+    )
+    if withheld:
+        counts[SUPPRESSED] = sorted([*counts.get(SUPPRESSED, []), *withheld])
 
     splits_fp = meds_dir / "metadata" / "subject_splits.parquet"
     splits: dict[str, Any] = {"present": splits_fp.is_file()}
@@ -494,7 +542,7 @@ def extract_cohort_stats(
         "task": task,
         "counts": counts,
         "splits": splits,
-        "per_subject": {"n_samples": rounded_distribution(per_subject["n_samples"], cfg)},
+        "per_subject": {"n_samples": rounded_distribution(per_subject["n_samples"], cfg), **measures},
         "age_at_prediction": age,
         "history": history,
         "time": {"by_year": keyed_outcome_cells(_cells(by_year, "year"), cfg)},

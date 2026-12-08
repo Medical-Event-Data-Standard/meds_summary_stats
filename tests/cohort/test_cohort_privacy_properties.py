@@ -83,3 +83,28 @@ def test_floors_hold_for_any_cohort(n_subjects, prevalence, held_out, rare_sex, 
     age = stats["age_at_prediction"]
     assert all(v <= 90 for v in age.get("quantiles", {}).values())
     assert age.get("mean", 0) <= 90
+
+
+@settings(max_examples=30, deadline=None)
+@given(n_subjects=st.integers(60, 200), n_outside=st.integers(0, 39), seed=st.integers(0, 10_000))
+def test_dataset_measures_never_isolate_the_subjects_outside_the_cohort(n_subjects, n_outside, seed):
+    """The cohort's dataset measures never describe a handful of subjects left out of it.
+
+    The dataset document publishes the same measures over every subject, so the cohort's may appear only
+    when nobody, or at least ``min_cell_size`` subjects, are left out of the cohort.
+    """
+    from meds_summary_stats.extract import PER_SUBJECT_MEASURES
+
+    with tempfile.TemporaryDirectory() as d:
+        labels, meds, raw = build_cohort(Path(d), n_subjects=n_subjects, seed=seed)
+        outside = raw["subject_id"].unique().sort().head(n_outside)
+        for fp in sorted(labels.rglob("*.parquet")):
+            pl.read_parquet(fp).filter(~pl.col("subject_id").is_in(outside.implode())).write_parquet(fp)
+        stats = extract_cohort_stats(labels, meds, CFG)
+
+    reported = [name for name in PER_SUBJECT_MEASURES if not stats["per_subject"][name].get("suppressed")]
+    hidden = 0 < n_outside < CFG.min_cell_size
+    assert not reported if hidden else reported
+    assert ("n_subjects_with_death" in stats["counts"]) is not hidden
+    age = stats["per_subject"]["age_years"]
+    assert all(v <= 90 for v in age.get("quantiles", {}).values()) and age.get("mean", 0) <= 90
