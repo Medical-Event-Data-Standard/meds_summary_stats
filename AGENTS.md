@@ -58,15 +58,23 @@ Four invariants hold everywhere in `extract.py`, and each is covered by a hypoth
     sanctioned grouping axis, because those groups are declared rather than inferred.
     `tests/test_integration.py::test_the_slash_slash_convention_is_never_interpreted` guards this.
 2. **No keyed cell below `min_cell_size` distinct subjects.** Route new keyed blocks through
-    `_suppress_keyed` rather than filtering by hand.
+    `suppress_keyed` rather than filtering by hand.
 3. **No `min` or `max`, anywhere, and no quantile with fewer than `min_numeric_cell_size`
     values beyond it.** Use quantiles. This is not negotiable for a new statistic. Choose which
-    quantiles to emit with `_reportable_quantiles`: near the tail of a small sample, linear
+    quantiles to emit with `reportable_quantiles`: near the tail of a small sample, linear
     interpolation mixes in the extreme itself, and a tail quantile can sit on one subject's value
     with only a handful beyond it, so a hand-rolled quantile can leak the `max` or close to it.
 4. **No `mean` or `std` finer than `std / n`.** Two baselines that differ by one subject give
     that subject's value back from their means. Round every new mean and standard deviation with
-    `_round_moments` (or emit it through `_distribution`), never with `_round_sig` alone.
+    `round_moments` (or emit it through `distribution`), never with `round_sig` alone.
+
+Cohort documents (`meds_summary_stats.cohort`) keep all four and add their own rules, in the cohort
+section of `privacy.py`: every count is rounded (`round_count`), an outcome needs `min_outcome_cell_size`
+subjects on each side (`outcome_reportable`), a single count from 1 to `min_cell_size - 1` is withheld
+(`small_counts`), and hiding continues until the hidden cells cannot be recovered from the published totals
+(`with_secondary`). They are covered by `tests/cohort/test_cohort_privacy_properties.py`. A change to the
+meaning of a cohort field bumps `COHORT_STATS_SCHEMA_VERSION` in `cohort/extract.py`, not
+`STATS_SCHEMA_VERSION`.
 
 Parent codes from `metadata/codes.parquet` are the one exception: they name published external
 terminologies, so vocabulary names are safe to emit. Their *statistics* are still suppressed.

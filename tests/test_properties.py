@@ -36,9 +36,7 @@ from meds_summary_stats.digests import digest, format_moment, ordered_by
 from meds_summary_stats.extract import (
     _aggregate,
     _code_vocabulary_map,
-    _distribution,
     _plan_chunks,
-    _qkey,
     _shard_paths,
     extract_summary_stats,
 )
@@ -51,6 +49,7 @@ from meds_summary_stats.ontology import (
     split_parent_code,
     vocabulary_expr,
 )
+from meds_summary_stats.privacy import distribution, quantile_key
 
 # Codes are drawn to look like real MEDS vocabularies: some carrying the `//` convention many ETLs
 # use, some entirely flat. Nothing in the package may treat those two shapes differently -- MEDS
@@ -73,7 +72,7 @@ _QUANTILE_CHOICES = (0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0
 
 
 def _moment_step(std: float | None, n: int) -> float:
-    """The rounding step ``_round_moments`` uses at most: ten times the smallest power of ten >= std/n.
+    """The rounding step ``round_moments`` uses at most: ten times the smallest power of ten >= std/n.
 
     The factor of ten absorbs the floating-point boundary where ``std / n`` is itself a power of ten.
     """
@@ -295,20 +294,20 @@ class TestPrivacyInvariants:
         lowered = [v - down for v in ordered[:k]] + ordered[k:]
         both = sorted([v - down for v in raised[:k]] + raised[k:])
 
-        before = _distribution(pl.Series(ordered), cfg)
+        before = distribution(pl.Series(ordered), cfg)
         if n < floor:
             assert before == {"n": n, "suppressed": True}
             return
 
-        after = _distribution(pl.Series(both), cfg)
+        after = distribution(pl.Series(both), cfg)
         assert before["quantiles"] == after["quantiles"], (before, after)
 
         for q in cfg.quantiles:
-            if _qkey(q) in before["quantiles"]:
+            if quantile_key(q) in before["quantiles"]:
                 continue
             raw = pl.Series(ordered).quantile(q, "linear")
             moved = {pl.Series(raised).quantile(q, "linear"), pl.Series(lowered).quantile(q, "linear")}
-            assert moved != {raw}, f"{_qkey(q)} withheld at n={n} but touches no tail value"
+            assert moved != {raw}, f"{quantile_key(q)} withheld at n={n} but touches no tail value"
 
     @settings(max_examples=300, deadline=None)
     @given(
@@ -334,7 +333,7 @@ class TestPrivacyInvariants:
         n = series.len()
         finest = math.ceil(math.log10(std / n))
 
-        doc = _distribution(series, ExtractConfig(min_numeric_cell_size=1, quantiles=()))
+        doc = distribution(series, ExtractConfig(min_numeric_cell_size=1, quantiles=()))
         for key in ("mean", "std"):
             published = doc[key]
             if published == 0:
@@ -348,7 +347,7 @@ class TestPrivacyInvariants:
         """The same guarantee for ``numeric_detail: quantiles``, which takes a separate code path.
 
         Full-column quantiles over ``numeric_value`` and ``time`` are computed over the whole
-        dataset rather than by :func:`_distribution`, so they need their own check. Moving the
+        dataset rather than by :func:`distribution`, so they need their own check. Moving the
         largest and smallest finite value, and the latest and earliest timestamp, must change no
         emitted quantile.
         """
@@ -470,7 +469,7 @@ class TestMeasurementsPerDay:
         # Quantiles that would touch one of the `floor` most extreme values are withheld (see
         # `test_no_quantile_depends_on_the_floor_most_extreme_values`); every one that is emitted
         # must match the reference.
-        level = {_qkey(q): q for q in cfg.quantiles}
+        level = {quantile_key(q): q for q in cfg.quantiles}
         for key, value in block["quantiles"].items():
             assert value == pytest.approx(expected.quantile(level[key], "linear"), **tol)
 
@@ -527,7 +526,7 @@ class TestFollowUpDays:
         assert block["mean"] == pytest.approx(expected.mean(), **moments)
         if expected.len() > 1:
             assert block["std"] == pytest.approx(expected.std(), **moments)
-        level = {_qkey(q): q for q in cfg.quantiles}
+        level = {quantile_key(q): q for q in cfg.quantiles}
         for key, value in block["quantiles"].items():
             assert value == pytest.approx(expected.quantile(level[key], "linear"), **tol)
 
@@ -596,7 +595,7 @@ class TestAgeYears:
         assert block["mean"] == pytest.approx(expected.mean(), **moments)
         if expected.len() > 1:
             assert block["std"] == pytest.approx(expected.std(), **moments)
-        level = {_qkey(q): q for q in cfg.quantiles}
+        level = {quantile_key(q): q for q in cfg.quantiles}
         for key, value in block["quantiles"].items():
             assert value == pytest.approx(expected.quantile(level[key], "linear"), **tol)
 

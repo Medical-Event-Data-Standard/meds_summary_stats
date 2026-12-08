@@ -16,7 +16,6 @@ from __future__ import annotations
 import datetime
 import itertools
 import json
-import math
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +23,17 @@ import meds
 import polars as pl
 
 from . import __version__
-from .config import NO_VOCABULARY, SUPPRESSED, ExtractConfig
+from .config import NO_VOCABULARY, ExtractConfig
 from .digests import combine_digests, digest, file_digest, format_moment, ordered_by
 from .ontology import is_recognized, key_expr, recognized_expr, vocabulary_expr
+from .privacy import (
+    distribution,
+    quantile_key,
+    reportable_quantiles,
+    round_moments,
+    round_sig,
+    suppress_keyed,
+)
 
 #: Version of the emitted stats document format.
 #:
@@ -55,28 +62,6 @@ class NotAMEDSDatasetError(ValueError):
     """Raised when the target directory has no readable MEDS data shards."""
 
 
-def _round_sig(value: float | None, sig_digits: int = 6) -> float | None:
-    """Round a float to a fixed number of significant digits, passing through null and non-finite.
-
-    Emitted floats are rounded so that irrelevant last-bit jitter -- which varies with shard count and
-    thread scheduling -- does not show up as a diff.
-
-    Examples:
-        >>> _round_sig(123.4567891), _round_sig(0.000123456789), _round_sig(0.0)
-        (123.457, 0.000123457, 0.0)
-        >>> _round_sig(None) is None
-        True
-        >>> _round_sig(float("nan"))
-        nan
-    """
-    if value is None:
-        return None
-    value = float(value)
-    if not math.isfinite(value) or value == 0:
-        return value
-    return round(value, sig_digits - 1 - math.floor(math.log10(abs(value))))
-
-
 def _iso(value: datetime.datetime | None) -> str | None:
     """Render a datetime as an ISO 8601 string, passing through null.
 
@@ -87,235 +72,6 @@ def _iso(value: datetime.datetime | None) -> str | None:
         True
     """
     return None if value is None else value.isoformat()
-
-
-def _qkey(q: float) -> str:
-    """Render a quantile as its stats-document key.
-
-    Percentile spelling rather than the raw fraction, because a key of ``0.5`` would contain the
-    path separator and force escaping into every policy rule and every report line that mentions a
-    quantile. Fractional percentiles use an underscore for the same reason.
-
-    Examples:
-        >>> [_qkey(q) for q in (0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99)]
-        ['p1', 'p5', 'p25', 'p50', 'p75', 'p95', 'p99']
-        >>> [_qkey(q) for q in (0.001, 0.999, 0.125)]
-        ['p0_1', 'p99_9', 'p12_5']
-
-        No key contains a path separator, at any precision:
-
-        >>> any("." in _qkey(q) for q in (0.001, 0.0125, 0.5, 0.9999))
-        False
-    """
-    return f"p{q * 100:g}".replace(".", "_")
-
-
-def _reportable_quantiles(n: int, cfg: ExtractConfig) -> tuple[float, ...]:
-    """The configured quantiles that leave at least ``cfg.min_numeric_cell_size`` values beyond them.
-
-    Every quantile in the document is computed with linear interpolation, which places quantile
-    ``q`` at position ``(n - 1) * q`` in the sorted values and mixes the two values either side of
-    it. Near the tail of a small sample, both of those can be the extremes: at ``n = 20``, ``p95``
-    and ``p99`` both lie between the second-largest and the largest value, and two linear
-    equations in two unknowns give the maximum back exactly. That would defeat the point of
-    reporting quantiles instead of a ``max``.
-
-    Keeping the extremes themselves out is not enough. At ``n = 101``, ``p99`` falls exactly on the
-    second-largest value: one subject's value, with a single subject beyond it. So a quantile is
-    reported only if at least ``k = cfg.min_numeric_cell_size`` values lie strictly below the lower
-    value it mixes and at least ``k`` strictly above the upper one, i.e. if its position is at least
-    ``k`` and at most ``n - 1 - k``. This is the same floor that governs every other cell, applied
-    to the tail a quantile describes; no change to the ``k`` smallest or ``k`` largest values can
-    move a reported quantile. The check is the same floating-point product polars uses to place the
-    quantile, so the two cannot disagree at a boundary such as ``p5`` at ``n = 401``, which falls
-    exactly on the 21st value.
-
-    Below ``cfg.min_numeric_cell_size`` values nothing is reportable at all.
-
-    Args:
-        n: The number of values the quantiles would be computed over.
-        cfg: Supplies the suppression floor and the configured quantiles.
-
-    Returns:
-        The reportable subset of ``cfg.quantiles``, in order.
-
-    Examples:
-        With the default quantiles and floor of 20, every quantile needs twenty values beyond it on
-        each side. The median needs 41 values, the quartiles 81, ``p5`` and ``p95`` 401, and ``p1``
-        and ``p99`` 2,001:
-
-        >>> cfg = ExtractConfig()
-        >>> cfg.quantiles, cfg.min_numeric_cell_size
-        ((0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99), 20)
-        >>> _reportable_quantiles(40, cfg), _reportable_quantiles(41, cfg)
-        ((), (0.5,))
-        >>> _reportable_quantiles(81, cfg)
-        (0.25, 0.5, 0.75)
-        >>> _reportable_quantiles(400, cfg) == _reportable_quantiles(81, cfg)
-        True
-        >>> _reportable_quantiles(401, cfg)
-        (0.05, 0.25, 0.5, 0.75, 0.95)
-        >>> _reportable_quantiles(2000, cfg) == _reportable_quantiles(401, cfg)
-        True
-        >>> _reportable_quantiles(2001, cfg) == cfg.quantiles
-        True
-
-        With the floor lowered to 1, only the extremes themselves are kept out. Even the median of
-        two values is their midpoint, a mix of both extremes, so it is withheld; three values are
-        the fewest that leave a median to report:
-
-        >>> low = ExtractConfig(min_numeric_cell_size=1, quantiles=(0.25, 0.5, 0.75))
-        >>> [_reportable_quantiles(n, low) for n in (1, 2, 3, 4, 5)]
-        [(), (), (0.5,), (0.5,), (0.25, 0.5, 0.75)]
-    """
-    k = cfg.min_numeric_cell_size
-    if n < k:
-        return ()
-    k = max(k, 1)
-    return tuple(q for q in cfg.quantiles if k <= (n - 1) * q <= n - 1 - k)
-
-
-def _round_moments(mean: float | None, std: float | None, n: int) -> tuple[float | None, float | None]:
-    """Round a mean and standard deviation so that differencing two documents gives back no value.
-
-    If an ETL adds or drops one subject between two committed baselines, the two means give that
-    subject's value back as ``x = n_after * mean_after - n_before * mean_before``, and the two
-    standard deviations give back ``(x - mean_before) ** 2``. With six significant digits that is
-    exact to a fraction of a unit.
-
-    So both are rounded to the smallest power of ten that is at least ``std / n``. Multiplied back
-    up by ``n``, a rounding step of that size is at least one standard deviation, so the differenced
-    value is no sharper than the spread of the population it came from. The step is far below the
-    standard error ``std / sqrt(n)``, so it costs nothing a comparison could detect. Rounding to
-    :func:`_round_sig`'s six significant digits is applied on top, so large samples are never
-    reported more finely than before.
-
-    With no spread (``std`` of 0, or a single value) there is nothing to protect beyond what the
-    count already says -- every value equals the mean -- and only :func:`_round_sig` applies.
-
-    Args:
-        mean: The raw mean.
-        std: The raw sample standard deviation.
-        n: The number of values both were computed over.
-
-    Returns:
-        The rounded ``(mean, std)``.
-
-    Examples:
-        Twenty ages with a spread of about 18 years get a step of 1 year, so one subject more or
-        less cannot be located more finely than 20 years:
-
-        >>> _round_moments(67.19523, 18.2875, 20)
-        (67.0, 18.0)
-
-        At 2,788 subjects the step is 0.01 years, and at 364,627 it is 0.0001:
-
-        >>> _round_moments(67.19523, 18.2875, 2788)
-        (67.2, 18.29)
-        >>> _round_moments(50.24487, 21.31502, 364_627)
-        (50.2449, 21.315)
-
-        A step coarser than the units digit rounds to a multiple of it:
-
-        >>> _round_moments(123.4, 1500.0, 20)
-        (100.0, 1500.0)
-
-        Below ten values the step can exceed the standard deviation itself, which then rounds to 0
-        or to the step. That only happens with ``min_numeric_cell_size`` lowered below its default
-        of 20; from 20 values on, the step is less than half the standard deviation.
-
-        >>> _round_moments(6.25, 4.59619, 2)
-        (10.0, 0.0)
-
-        Without spread, or without values, only the significant-digit rounding applies:
-
-        >>> _round_moments(3.14159265, 0.0, 50), _round_moments(None, None, 0)
-        ((3.14159, 0.0), (None, None))
-    """
-    if mean is None or std is None or n < 1 or not math.isfinite(std) or std <= 0:
-        return _round_sig(mean), _round_sig(std)
-    digits = -math.ceil(math.log10(std / n))
-    return _round_sig(round(float(mean), digits)), _round_sig(round(float(std), digits))
-
-
-def _distribution(series: pl.Series, cfg: ExtractConfig) -> dict[str, Any]:
-    """Summarize a numeric series as counts, moments, and quantiles.
-
-    Below ``cfg.min_numeric_cell_size`` non-null values, only the count is emitted: quantiles over a
-    handful of observations are close to reporting the observations themselves. Above it, a
-    quantile with fewer than ``cfg.min_numeric_cell_size`` values beyond it on either side is left
-    out of ``quantiles`` (see :func:`_reportable_quantiles`), so small samples report fewer
-    quantiles than large ones. The mean and standard deviation are rounded so that two documents
-    differing by one value cannot be differenced into it (see :func:`_round_moments`).
-
-    Args:
-        series: The values to summarize. Nulls are excluded from every statistic.
-        cfg: Supplies the suppression floor and the quantiles to report.
-
-    Returns:
-        A dict with ``n`` and, when not suppressed, ``mean``, ``std``, and ``quantiles``. The
-        ``quantiles`` key is present whenever the summary is not suppressed, so the document's shape
-        depends only on the floor; it is an empty mapping when no configured quantile can be
-        reported at this ``n``.
-
-    Examples:
-        With a floor of 3, the median of seven values has three on each side and is reported. The
-        standard deviation of 2.16 over seven values is rounded to a step of 1:
-
-        >>> cfg = ExtractConfig(min_numeric_cell_size=3, quantiles=(0.5,))
-        >>> _distribution(pl.Series([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, None]), cfg)
-        {'n': 7, 'mean': 4.0, 'std': 2.0, 'quantiles': {'p50': 4.0}}
-
-        The tails are withheld until the sample is large enough that twenty values lie beyond them.
-        With the default quantiles at 81 values, the quartiles are reported but nothing nearer the
-        tails, so a record of 3,652 days among eighty of under a month cannot be read back out:
-
-        >>> spans = pl.Series([10 + 0.25 * i for i in range(80)] + [3652.75])
-        >>> _distribution(spans, ExtractConfig())["quantiles"]
-        {'p25': 15.0, 'p50': 20.0, 'p75': 25.0}
-
-        When no quantile can be reported, the mapping is empty rather than absent:
-
-        >>> _distribution(pl.Series([1.0, 2.0]), ExtractConfig(min_numeric_cell_size=2, quantiles=(0.5,)))
-        {'n': 2, 'mean': 2.0, 'std': 1.0, 'quantiles': {}}
-
-        Below the floor, the summary collapses to a bare count plus an explicit marker, so a reader
-        can tell "suppressed" from "absent":
-
-        >>> _distribution(pl.Series([1.0, 2.0]), cfg)
-        {'n': 2, 'suppressed': True}
-
-        An all-null series is reported as empty rather than as a wall of nulls:
-
-        >>> _distribution(pl.Series([None, None], dtype=pl.Float64), cfg)
-        {'n': 0, 'suppressed': True}
-
-        The summary depends only on the values, not on their order or on how they are laid out in
-        memory. Floating-point sums do depend on both. Without sorting, the standard deviation of a
-        hundred copies of 4/3, which is zero in exact arithmetic, comes out as 4e-16 or 7e-16
-        depending on how the series is split:
-
-        >>> same = [4 / 3] * 100
-        >>> split = pl.concat([pl.Series(same[:37]), pl.Series(same[37:])], rechunk=False)
-        >>> _distribution(pl.Series(same), cfg) == _distribution(split, cfg)
-        True
-    """
-    # The per-subject and per-code frames come out of group-bys and chunk concatenation in no fixed
-    # order. Sorting first means the same values always give the same document, which the
-    # comparison relies on.
-    series = series.drop_nulls().sort()
-    n = series.len()
-    if n < cfg.min_numeric_cell_size:
-        return {"n": n, "suppressed": True}
-    mean, std = _round_moments(series.mean(), series.std(), n)
-    return {
-        "n": n,
-        "mean": mean,
-        "std": std,
-        "quantiles": {
-            _qkey(q): _round_sig(series.quantile(q, "linear")) for q in _reportable_quantiles(n, cfg)
-        },
-    }
 
 
 def _concentration(counts: list[int]) -> dict[str, Any]:
@@ -375,7 +131,7 @@ def _concentration(counts: list[int]) -> dict[str, Any]:
 
     for k in _TOP_K_LEVELS:
         head = cumulative[min(k, len(cumulative)) - 1]
-        out[f"frac_measurements_in_top_{k}"] = _round_sig(head / total)
+        out[f"frac_measurements_in_top_{k}"] = round_sig(head / total)
     for level in _CONCENTRATION_LEVELS:
         target = level * total
         n_needed = next(i + 1 for i, c in enumerate(cumulative) if c >= target)
@@ -425,77 +181,6 @@ def _observed() -> pl.Expr:
     """
     life_event = pl.col("code").is_in([meds.birth_code, meds.death_code]).fill_null(False)
     return (pl.col("time").is_not_null() & ~life_event).alias("observed")
-
-
-def _suppress_keyed(
-    rows: list[dict[str, Any]],
-    key: str,
-    cfg: ExtractConfig,
-    sum_fields: tuple[str, ...],
-    count_name: str,
-) -> dict[str, Any]:
-    """Drop keyed entries backed by too few subjects, rolling them into a single aggregate.
-
-    The suppressed entries' keys are never emitted -- only how many there were and their pooled
-    volume. Pooled subject counts are deliberately omitted, because summing distinct-subject counts
-    across keys double-counts and would read as a larger cohort than exists.
-
-    Args:
-        rows: One dict per keyed entry. Each must carry ``key`` and ``n_subjects``.
-        key: The field naming the entry.
-        cfg: Supplies ``min_cell_size``.
-        sum_fields: Numeric fields to total across suppressed entries.
-        count_name: Name for the count of suppressed entries in the rollup.
-
-    Returns:
-        A mapping from surviving key to its stats, plus a ``<suppressed>`` entry when anything was
-        dropped.
-
-    Examples:
-        >>> from pprint import pprint
-        >>> cfg = ExtractConfig(min_cell_size=10)
-        >>> rows = [
-        ...     {"split": "train", "n_subjects": 800, "n_measurements": 9000},
-        ...     {"split": "tuning", "n_subjects": 100, "n_measurements": 1000},
-        ...     {"split": "pilot", "n_subjects": 3, "n_measurements": 40},
-        ... ]
-        >>> pprint(_suppress_keyed(rows, "split", cfg, ("n_measurements",), "n_splits"))
-        {'<suppressed>': {'n_measurements': 40, 'n_splits': 1},
-         'train': {'n_measurements': 9000, 'n_subjects': 800},
-         'tuning': {'n_measurements': 1000, 'n_subjects': 100}}
-
-        With nothing below the floor, no rollup entry is emitted at all:
-
-        >>> pprint(_suppress_keyed(rows[:2], "split", cfg, ("n_measurements",), "n_splits"))
-        {'train': {'n_measurements': 9000, 'n_subjects': 800},
-         'tuning': {'n_measurements': 1000, 'n_subjects': 100}}
-
-        A key colliding with the sentinel would make the rollup ambiguous, so it is rejected:
-
-        >>> _suppress_keyed([{"split": SUPPRESSED, "n_subjects": 99}], "split", cfg, (), "n_splits")
-        Traceback (most recent call last):
-            ...
-        ValueError: Key '<suppressed>' collides with the suppression sentinel
-    """
-    kept: dict[str, Any] = {}
-    rollup: dict[str, Any] = {count_name: 0, **dict.fromkeys(sum_fields, 0)}
-    n_suppressed = 0
-
-    for row in rows:
-        name = row[key]
-        if name == SUPPRESSED:
-            raise ValueError(f"Key {SUPPRESSED!r} collides with the suppression sentinel")
-        if (row.get("n_subjects") or 0) < cfg.min_cell_size:
-            n_suppressed += 1
-            for field in sum_fields:
-                rollup[field] += row.get(field) or 0
-            continue
-        kept[name] = {k: v for k, v in sorted(row.items()) if k != key}
-
-    if n_suppressed:
-        rollup[count_name] = n_suppressed
-        kept[SUPPRESSED] = dict(sorted(rollup.items()))
-    return dict(sorted(kept.items()))
 
 
 def _read_dataset_metadata(meds_dir: Path) -> tuple[bool, dict[str, Any]]:
@@ -1538,18 +1223,19 @@ def _aggregate(
 
     if cfg.numeric_detail == "quantiles":
         # Each frame carries `n`, the number of values its quantiles were computed over, from the
-        # same query, so `_reportable_quantiles` judges exactly the sample the quantiles describe.
+        # same query, so `reportable_quantiles` judges exactly the sample the quantiles describe.
         whole = chunks[0] if len(chunks) == 1 else pl.concat(chunks)
         finite = _finite_numeric()
         frames["numeric_quantiles"] = whole.select(
-            n=finite.count(), **{f"q{_qkey(q)}": finite.quantile(q, "linear") for q in cfg.quantiles}
+            n=finite.count(), **{f"q{quantile_key(q)}": finite.quantile(q, "linear") for q in cfg.quantiles}
         ).collect(engine="streaming")
         frames["time_quantiles"] = (
             whole.drop_nulls("time")
             .select(
                 n=pl.len(),
                 **{
-                    f"q{_qkey(q)}": pl.col("time").dt.epoch("us").quantile(q, "linear") for q in cfg.quantiles
+                    f"q{quantile_key(q)}": pl.col("time").dt.epoch("us").quantile(q, "linear")
+                    for q in cfg.quantiles
                 },
             )
             .collect(engine="streaming")
@@ -1658,8 +1344,8 @@ def _codes_block(per_code: pl.DataFrame, cfg: ExtractConfig) -> dict[str, Any]:
             "thresholded": thresholded,
         },
         "occurrence": {
-            "n_measurements": _distribution(per_code["n_measurements"].cast(pl.Float64), cfg),
-            "n_subjects": _distribution(per_code["n_subjects"].cast(pl.Float64), cfg),
+            "n_measurements": distribution(per_code["n_measurements"].cast(pl.Float64), cfg),
+            "n_subjects": distribution(per_code["n_subjects"].cast(pl.Float64), cfg),
         },
         "concentration": _concentration(n_measurements),
     }
@@ -1842,7 +1528,7 @@ def _ontology_block(
             "keys_digest": digest(keys),
         }
         if (volume.get("numeric_n_finite") or 0) >= cfg.min_numeric_cell_size:
-            mean, std = _round_moments(
+            mean, std = round_moments(
                 volume["numeric_mean"], volume["numeric_std"], volume["numeric_n_finite"]
             )
             row["numeric"] = {"n_finite": volume["numeric_n_finite"], "mean": mean, "std": std}
@@ -1869,8 +1555,8 @@ def _ontology_block(
         "n_vocabularies": links["vocabulary"].n_unique(),
         "n_vocabularies_recognized": sum(1 for r in rows if r["recognized"]),
         "n_codes_in_multiple_vocabularies": int((per_code_vocabularies["n_vocabularies"] > 1).sum()),
-        "parents_per_code": _distribution(per_code_parents["n_parents"].cast(pl.Float64), cfg),
-        "vocabularies_per_code": _distribution(
+        "parents_per_code": distribution(per_code_parents["n_parents"].cast(pl.Float64), cfg),
+        "vocabularies_per_code": distribution(
             per_code_parents.join(per_code_vocabularies, on="code", how="left")["n_vocabularies"]
             .fill_null(0)
             .cast(pl.Float64),
@@ -1880,16 +1566,16 @@ def _ontology_block(
             "n_observed_codes": n_observed,
             "n_observed_codes_with_parents": n_observed_mapped,
             "n_observed_codes_without_parents": n_observed - n_observed_mapped,
-            "frac_observed_codes_with_parents": _round_sig(
+            "frac_observed_codes_with_parents": round_sig(
                 n_observed_mapped / n_observed if n_observed else None
             ),
             "n_measurements_mapped": n_mapped,
             "n_measurements_unmapped": n_unmapped,
-            "frac_measurements_mapped": _round_sig(
+            "frac_measurements_mapped": round_sig(
                 n_mapped / n_total_measurements if n_mapped is not None and n_total_measurements else None
             ),
         },
-        "by_vocabulary": _suppress_keyed(
+        "by_vocabulary": suppress_keyed(
             rows, "vocabulary", cfg, ("n_measurements", "n_child_codes"), "n_vocabularies"
         ),
     }
@@ -2054,7 +1740,7 @@ def _code_metadata_block(
     }
     if "description" in schema:
         lengths = lf.select(pl.col("description").str.len_chars()).collect()["description"]
-        block["description_length"] = _distribution(lengths.cast(pl.Float64), cfg)
+        block["description_length"] = distribution(lengths.cast(pl.Float64), cfg)
     block["ontology"] = _ontology_block(
         meds_dir, by_vocabulary, unmapped, observed_codes, n_total_measurements, cfg
     )
@@ -2119,7 +1805,7 @@ def _splits_block(meds_dir: Path, per_subject: pl.DataFrame, cfg: ExtractConfig)
         "n_splits": splits["split"].n_unique(),
         "n_subjects_in_data_without_split": len(data_subjects - split_subjects),
         "n_subjects_in_splits_without_data": len(split_subjects - data_subjects),
-        "by_split": _suppress_keyed(rows, "split", cfg, ("n_measurements",), "n_splits"),
+        "by_split": suppress_keyed(rows, "split", cfg, ("n_measurements",), "n_splits"),
     }
 
 
@@ -2162,7 +1848,7 @@ def _counts_block(overall: pl.DataFrame, per_subject: pl.DataFrame) -> dict[str,
          'quality': {'n_empty_code': 0, 'n_null_code': 0, 'n_null_subject_id': 0}}
     """
     row = overall.to_dicts()[0]
-    mean, std = _round_moments(row["numeric_mean"], row["numeric_std"], row["numeric_n_finite"] or 0)
+    mean, std = round_moments(row["numeric_mean"], row["numeric_std"], row["numeric_n_finite"] or 0)
     return {
         "n_subjects": row["n_subjects"],
         "n_measurements": row["n_measurements"],
@@ -2200,7 +1886,7 @@ def _measurements_per_day(per_subject: pl.DataFrame) -> pl.Series:
     would not.
 
     A subject whose span is zero has no rate: one distinct timestamp, or none at all. Such subjects
-    are null here, so :func:`_distribution` leaves them out and its ``n`` counts only the subjects
+    are null here, so :func:`distribution` leaves them out and its ``n`` counts only the subjects
     that have a rate. They are not given an infinite or zero rate.
 
     Args:
@@ -2245,7 +1931,7 @@ def _follow_up_days(per_subject: pl.DataFrame) -> pl.Series:
     encounter. Unlike ``span_days``, this is the time the dataset actually observed the subject.
 
     A subject with a single counted timestamp has a follow-up of zero, which is a real value and is
-    kept. A subject with no counted rows at all is null, so :func:`_distribution` leaves them out.
+    kept. A subject with no counted rows at all is null, so :func:`distribution` leaves them out.
 
     Args:
         per_subject: The per-subject aggregate, with ``t_observed_min`` and ``t_observed_max``.
@@ -2287,7 +1973,7 @@ def _age_years(per_subject: pl.DataFrame) -> pl.Series:
     earliest timestamped ``meds.birth_code`` row.
 
     A subject without a timestamped birth, or without a counted row, has no age and is null, so
-    :func:`_distribution` leaves them out. A birth recorded after the subject's events gives a
+    :func:`distribution` leaves them out. A birth recorded after the subject's events gives a
     negative age. That is an error in the data, and it is reported as it is, never clipped.
 
     Ages of :data:`AGE_TOP_CODE_YEARS` (90) or more are top-coded to 90, before any statistic is
@@ -2360,7 +2046,7 @@ def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[st
 
         Over two subjects the moments are rounded to a step of 10, which keeps a subject added or
         dropped in the next document from being read out of the difference (see
-        :func:`_round_moments`). The per-subject values underneath show the definitions better.
+        :func:`round_moments`). The per-subject values underneath show the definitions better.
 
         Follow-up leaves out the life events, so it is shorter than the span: 3 and 2 days.
 
@@ -2390,13 +2076,13 @@ def _per_subject_block(per_subject: pl.DataFrame, cfg: ExtractConfig) -> dict[st
     """
     span_days = (per_subject["t_max"] - per_subject["t_min"]).dt.total_seconds().cast(pl.Float64) / 86400.0
     return {
-        "n_measurements": _distribution(per_subject["n_measurements"].cast(pl.Float64), cfg),
-        "n_events": _distribution(per_subject["n_events"].cast(pl.Float64), cfg),
-        "n_unique_codes": _distribution(per_subject["n_unique_codes"].cast(pl.Float64), cfg),
-        "span_days": _distribution(span_days, cfg),
-        "follow_up_days": _distribution(_follow_up_days(per_subject), cfg),
-        "age_years": _distribution(_age_years(per_subject), cfg),
-        "measurements_per_day": _distribution(_measurements_per_day(per_subject), cfg),
+        "n_measurements": distribution(per_subject["n_measurements"].cast(pl.Float64), cfg),
+        "n_events": distribution(per_subject["n_events"].cast(pl.Float64), cfg),
+        "n_unique_codes": distribution(per_subject["n_unique_codes"].cast(pl.Float64), cfg),
+        "span_days": distribution(span_days, cfg),
+        "follow_up_days": distribution(_follow_up_days(per_subject), cfg),
+        "age_years": distribution(_age_years(per_subject), cfg),
+        "measurements_per_day": distribution(_measurements_per_day(per_subject), cfg),
     }
 
 
@@ -2444,18 +2130,18 @@ def _time_block(
     block: dict[str, Any] = {
         "n_measurements_with_time": int(by_year["n_measurements"].sum()),
         "n_years_observed": by_year.height,
-        "by_year": _suppress_keyed(rows, "year", cfg, ("n_measurements",), "n_years"),
+        "by_year": suppress_keyed(rows, "year", cfg, ("n_measurements",), "n_years"),
     }
     if time_quantiles is not None:
         row = time_quantiles.to_dicts()[0]
         # A reportable quantile is never null: it needs at least three timestamped rows.
         block["quantiles"] = {
-            _qkey(q): _iso(
-                datetime.datetime.fromtimestamp(row[f"q{_qkey(q)}"] / 1e6, tz=datetime.UTC).replace(
+            quantile_key(q): _iso(
+                datetime.datetime.fromtimestamp(row[f"q{quantile_key(q)}"] / 1e6, tz=datetime.UTC).replace(
                     tzinfo=None
                 )
             )
-            for q in _reportable_quantiles(row["n"], cfg)
+            for q in reportable_quantiles(row["n"], cfg)
         }
     return block
 
@@ -2603,7 +2289,8 @@ def extract_summary_stats(
     if (numeric_quantiles := frames.get("numeric_quantiles")) is not None:
         row = numeric_quantiles.to_dicts()[0]
         stats["counts"]["numeric"]["quantiles"] = {
-            _qkey(q): _round_sig(row[f"q{_qkey(q)}"]) for q in _reportable_quantiles(row["n"], cfg)
+            quantile_key(q): round_sig(row[f"q{quantile_key(q)}"])
+            for q in reportable_quantiles(row["n"], cfg)
         }
     return stats
 
@@ -2662,6 +2349,15 @@ def read_summary_stats(path: str | Path) -> dict[str, Any]:
         ...     sorted(read_summary_stats(fp))
         ['counts', 'stats_schema_version']
 
+        A cohort document (``meds_summary_stats.cohort``) is refused, with a pointer to its reader:
+
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     fp = write_summary_stats({"kind": "cohort", "stats_schema_version": 2}, Path(tmp) / "c.json")
+        ...     read_summary_stats(fp)
+        Traceback (most recent call last):
+            ...
+        ValueError: .../c.json is a cohort stats document; read it with read_cohort_stats
+
         A file from a future format version is rejected rather than misread:
 
         >>> with tempfile.TemporaryDirectory() as tmp:
@@ -2684,6 +2380,8 @@ def read_summary_stats(path: str | Path) -> dict[str, Any]:
     stats = json.loads(path.read_text())
     if not isinstance(stats, dict) or "stats_schema_version" not in stats:
         raise ValueError(f"{path} is not a summary-stats document (no stats_schema_version field)")
+    if stats.get("kind") == "cohort":
+        raise ValueError(f"{path} is a cohort stats document; read it with read_cohort_stats")
     if stats["stats_schema_version"] != STATS_SCHEMA_VERSION:
         raise ValueError(
             f"{path} has stats_schema_version {stats['stats_schema_version']}; "

@@ -45,6 +45,19 @@ action that reminds pull requests to regenerate a credentialed baseline. See
 uvx --from meds_summary_stats baseline_MEDS_summary_stats full --input-dir "$RAW_INPUT_DIR"
 ```
 
+## Cohorts
+
+The same machinery summarizes a task cohort: a set of labels in the MEDS label schema (from ACES or any
+other tool) plus the dataset they came from. It reports counts, prevalence, per-split cells, and age,
+history, year and sex distributions, with stricter rules than dataset documents (rounded counts, an
+outcome floor, secondary suppression). See [**`docs/cohort-stats.md`**](docs/cohort-stats.md):
+
+```bash
+extract_MEDS_cohort_stats /path/to/labels /path/to/meds -o stats.json --task-config task.yaml
+compare_MEDS_cohort_stats baseline.json stats.json
+check_MEDS_cohort_stats cohort_stats/ --tasks-dir tasks/
+```
+
 ## A worked example
 
 Three complete MEDS datasets are committed under [`examples/datasets/`](examples/datasets), so
