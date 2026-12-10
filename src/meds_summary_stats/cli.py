@@ -259,16 +259,24 @@ def emit_report(report: ComparisonReport, args: argparse.Namespace) -> str:
         ...     print(json.loads(out.read_text())["status"], md.read_text() == markdown)
         pass True
     """
+    markdown = render_markdown(report)
+    write_outputs(args, report.to_dict(), render_text(report), markdown)
+    return markdown
+
+
+def write_outputs(args: argparse.Namespace, payload: dict, text: str, markdown: str) -> None:
+    """Prints ``text`` unless ``--quiet``, and writes the JSON ``payload`` and ``markdown`` where asked.
+
+    The part of :func:`emit_report` that does not depend on what kind of report it is.
+    """
     if not args.quiet:
-        print(render_text(report))
+        print(text)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n")
-    markdown = render_markdown(report)
+        args.output.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     if args.markdown is not None:
         args.markdown.parent.mkdir(parents=True, exist_ok=True)
         args.markdown.write_text(markdown)
-    return markdown
 
 
 def _compare_parser() -> argparse.ArgumentParser:
@@ -450,6 +458,64 @@ def compare_main(argv: list[str] | None = None) -> int:
     _write_github_outputs(report)
 
     return EXIT_REGRESSION if report.failed else 0
+
+
+def contrast_main(argv: list[str] | None = None) -> int:
+    """Sets dataset and cohort documents side by side, with SMDs against a reference.
+
+    Exits 0 whatever the differences, since a contrast describes and never judges, and 3 on input
+    errors.
+
+    Examples:
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     tmp = Path(tmp)
+        ...     _ = extract_main([str(simple_static_MEDS), "-o", str(tmp / "a.json")])
+        ...     a = str(tmp / "a.json")
+        ...     out = str(tmp / "c.json")
+        ...     code = contrast_main([a, a, "--label", "a", "--label", "b", "--quiet", "-o", out])
+        ...     contrast = json.loads((tmp / "c.json").read_text())
+        >>> code, [p["label"] for p in contrast["populations"]]
+        (0, ['a', 'b'])
+
+        A file that cannot be read is an input error:
+
+        >>> contrast_main(["nope.json"])
+        3
+    """
+    from .contrast import DEFAULT_SMD_THRESHOLD, contrast_populations
+    from .contrast import render_markdown as contrast_markdown
+    from .contrast import render_text as contrast_text
+
+    parser = argparse.ArgumentParser(
+        prog="contrast_MEDS_populations",
+        description=(
+            "Set dataset and cohort stats files side by side as a Table 1, with standardized mean "
+            "differences (SMD) against a reference. Reads no data."
+        ),
+    )
+    parser.add_argument("documents", type=Path, nargs="+", help="Dataset and cohort stats JSON files.")
+    parser.add_argument(
+        "--label", action="append", default=None, help="A column label; give one per document, in order."
+    )
+    parser.add_argument(
+        "--reference", type=int, default=0, help="Index of the document the others are contrasted with."
+    )
+    parser.add_argument(
+        "--smd-threshold",
+        type=float,
+        default=DEFAULT_SMD_THRESHOLD,
+        help=f"Flag an SMD at least this large (default {DEFAULT_SMD_THRESHOLD}).",
+    )
+    add_report_arguments(parser)
+    args = parser.parse_args(argv)
+    try:
+        documents = [json.loads(path.read_text()) for path in args.documents]
+        contrast = contrast_populations(documents, args.label, args.reference, args.smd_threshold)
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_INPUT_ERROR
+    write_outputs(args, contrast.to_dict(), contrast_text(contrast), contrast_markdown(contrast))
+    return 0
 
 
 def _write_github_outputs(report: ComparisonReport) -> None:
