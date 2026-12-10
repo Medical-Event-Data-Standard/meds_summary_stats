@@ -41,13 +41,13 @@ stats["splits"]["by_split"]["held_out"]
 
 | Block               | Contents                                                                                            |
 | ------------------- | --------------------------------------------------------------------------------------------------- |
-| `counts`            | samples, subjects, positives, prevalence, subject-level prevalence                                  |
+| `counts`            | samples, subjects, positives, prevalence, subject-level prevalence; subjects with a recorded death  |
 | `splits.by_split`   | the same per split                                                                                  |
 | `age_at_prediction` | moments, quantiles, and a table by fixed age bin (`0-17`, `18-29`, by decade, `90+`)                |
 | `history`           | days from first event to prediction; measurements, events and distinct codes before each prediction |
 | `time.by_year`      | a table by prediction year, as recorded (shifted years on a date-shifted source)                    |
 | `demographics`      | a table by category for each mapped attribute; sex by default                                       |
-| `per_subject`       | samples per subject                                                                                 |
+| `per_subject`       | samples per subject; and the dataset document's per-subject measures over the cohort's subjects     |
 | `quality`           | duplicate samples, null prediction times, predictions before birth or with no history               |
 | `dataset`, `task`   | dataset name and version, ETL and MEDS versions; task name and a sha256 of the task YAML            |
 | `layout`, `config`  | label columns and shard count; the thresholds the file was extracted with                           |
@@ -91,13 +91,28 @@ block off.
 4. **No recovery by subtraction.** Totals are published, so hiding continues with the next-smallest
     cell until the hidden cells number at least two and together clear the floor.
 5. **Rounded counts.** Every count of samples or subjects is rounded to a multiple of `round_counts`
-    (default 5) and prevalence is the ratio of rounded counts, so related cohorts and successive
-    versions of a file cannot be subtracted to isolate a few subjects.
+    (default 5) and prevalence is the ratio of rounded counts. This blurs subtraction between related
+    cohorts and successive versions of a file, but does not prevent it: when two files differ by a
+    few subjects, a rounded count still changes in about one case in five, and when it does it says
+    which cell those subjects are in. See "Related documents" below.
 6. **No extremes.** No minimum or maximum; quantiles need `min_numeric_cell_size` observations
     beyond them on each side, means are rounded to at least `std / n`, and ages are top-coded at 90.
 7. **No identifiers or digests of them.** No subject ID, no timestamp, no code string, no hash over
     rows. The task config is recorded as a sha256 only, since its predicates name dataset codes.
 8. **No tiny cohorts.** Fewer than `min_cohort_size` subjects (default 20) and nothing is emitted.
+9. **No tiny complement.** The dataset document publishes the per-subject measures over every subject,
+    so the cohort's are withheld (with its death count) when 1 to `min_cell_size - 1` subjects of the
+    dataset are outside the cohort: subtracting the two would describe those few.
+
+### Related documents
+
+Each rule above applies to one file. It cannot see the other files published alongside it, so it
+cannot stop two of them from being subtracted: two tasks whose cohorts differ by a few subjects, two
+versions of a cohort, or a cohort and its dataset beyond what rule 9 covers. Rounded moments protect
+one subject's value (see [`stats-surface.md`](stats-surface.md)); a group of a few subjects comes back
+to roughly `std / k`, and counts and quantiles leak which cell or quantile band they fall in. Before
+publishing a set of cohorts over the same dataset version, check that no two of them, and no cohort
+and its dataset, differ by between 1 and `min_cell_size - 1` subjects.
 
 This is statistical disclosure control. It is not differential privacy or a HIPAA expert
 determination, and each data source's use agreement still decides what may be published.
@@ -210,6 +225,16 @@ record instead of at prediction time, and it has no sex, so those numbers are no
 Expectations that depend on the task, such as how large a share of the dataset a cohort should be, belong
 to the caller. In Python: `check_cohort_against_dataset(cohort, dataset)`, which returns a report in the
 format of `compare_summary_stats` (the dataset document is the baseline).
+
+## Contrasting cohorts and datasets
+
+`contrast_MEDS_populations` sets any number of stats files side by side as a "Table 1": a cohort
+against the dataset it was selected from, cohorts of different tasks or datasets, or datasets against
+each other. See [`contrast.md`](contrast.md).
+
+```bash
+contrast_MEDS_populations dataset.json cohort.json --markdown contrast.md
+```
 
 ## Keeping stats files next to task definitions
 
