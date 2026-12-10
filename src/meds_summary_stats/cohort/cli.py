@@ -165,3 +165,51 @@ def against_dataset_main(argv: list[str] | None = None) -> int:
     )
     emit_report(report, args)
     return 1 if report.failed else 0
+
+
+def release_main(argv: list[str] | None = None) -> int:
+    """Checks cohorts for overlaps before release; exits 1 on a conflict.
+
+    Prints the names of conflicting cohorts only, never a subject ID or the size of a small difference.
+    With ``--record``, a clean set is added to the ledger.
+    """
+    from ..config import CohortConfig
+    from .release import check_release, record_release
+
+    parser = argparse.ArgumentParser(
+        prog="check_MEDS_cohort_release",
+        description=(
+            "Before publishing cohort stats files, check that no two of the cohorts, no cohort and its "
+            "dataset, and no cohort and one released before differ by 1 to min_cell_size - 1 subjects. "
+            "Runs where the data is: it reads the labels and the dataset's subject IDs."
+        ),
+    )
+    parser.add_argument(
+        "cohorts", nargs="+", help="NAME=LABELS: a cohort's name and its labels directory or file."
+    )
+    parser.add_argument("--meds-dir", required=True, help="The MEDS dataset the labels were extracted from.")
+    parser.add_argument(
+        "--ledger",
+        help="Directory of earlier releases. It holds subject IDs: keep it with the data, never publish it.",
+    )
+    parser.add_argument("--record", action="store_true", help="Record a clean release in the ledger.")
+    parser.add_argument("--min-cell-size", type=int, default=CohortConfig().min_cell_size)
+    args = parser.parse_args(argv)
+
+    cohorts = {}
+    for item in args.cohorts:
+        name, sep, path = item.partition("=")
+        if not sep or not name or not path:
+            parser.error(f"expected NAME=LABELS, got {item!r}")
+        if name in cohorts:
+            parser.error(f"cohort {name!r} given twice")
+        cohorts[name] = path
+    if args.record and not args.ledger:
+        parser.error("--record needs --ledger")
+
+    check = check_release(cohorts, args.meds_dir, args.ledger, CohortConfig(min_cell_size=args.min_cell_size))
+    print(check.render())
+    if args.record and check.ok:
+        record_release(check, args.ledger)
+        print(f"recorded {len(cohorts)} cohort{'s' if len(cohorts) != 1 else ''} in the ledger.")
+    return 0 if check.ok else 1

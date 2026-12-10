@@ -57,7 +57,8 @@ extract_MEDS_cohort_stats /path/to/labels /path/to/meds -o stats.json --task-con
 compare_MEDS_cohort_stats baseline.json stats.json
 check_MEDS_cohort_stats cohort_stats/ --tasks-dir tasks/
 check_MEDS_cohort_against_dataset stats.json dataset.json
-contrast_MEDS_populations dataset.json stats.json other_cohort.json # a Table 1 with SMDs
+check_MEDS_cohort_release task_a=labels_a/ task_b=labels_b/ --meds-dir meds/ --ledger ledger/ # before release
+contrast_MEDS_populations dataset.json stats.json other_cohort.json                           # a Table 1 with SMDs
 ```
 
 [`docs/contrast.md`](docs/contrast.md) describes the contrast: any mix of dataset and cohort files, side by side.

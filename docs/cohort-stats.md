@@ -112,7 +112,8 @@ versions of a cohort, or a cohort and its dataset beyond what rule 9 covers. Rou
 one subject's value (see [`stats-surface.md`](stats-surface.md)); a group of a few subjects comes back
 to roughly `std / k`, and counts and quantiles leak which cell or quantile band they fall in. Before
 publishing a set of cohorts over the same dataset version, check that no two of them, and no cohort
-and its dataset, differ by between 1 and `min_cell_size - 1` subjects.
+and its dataset, differ by between 1 and `min_cell_size - 1` subjects: `check_MEDS_cohort_release` does
+this where the labels are (see "Before releasing related cohorts" below).
 
 This is statistical disclosure control. It is not differential privacy or a HIPAA expert
 determination, and each data source's use agreement still decides what may be published.
@@ -256,6 +257,29 @@ needs to regenerate after a task is edited:
       uvx --from meds_summary_stats check_MEDS_cohort_stats \
         cohort_stats --tasks-dir src/MEDS_DEV/tasks
 ```
+
+## Before releasing related cohorts
+
+Each privacy rule above applies to one file, so it cannot stop two published files over almost the same
+subjects from being subtracted to describe the few that differ. Two tasks whose cohorts differ by a
+handful, two versions of a task, or a cohort that leaves out only a few of its dataset's subjects are such
+pairs. The files do not record their subjects, so the check has to run where the labels are:
+
+```bash
+check_MEDS_cohort_release mortality/in_icu/first_24h=labels/mortality hypotension=labels/hypotension \
+	--meds-dir meds/ --ledger /secure/release-ledger --record
+```
+
+It compares every pair of the cohorts given, each cohort with the dataset, and each cohort with every
+cohort the ledger records as released for the same dataset. A pair that differs by 1 to
+`min_cell_size - 1` subjects is a conflict, and the command exits 1. Release one of the two, or neither,
+as it is. It prints only the names of conflicting cohorts, never a subject ID or the size of a small
+difference. `--record` adds a clean set to the ledger, as a new file; nothing in it is ever rewritten.
+
+The ledger holds subject IDs. Keep it with the data, under the same access rules, and never publish it.
+Subject IDs are compared as they are, so a dataset version that re-keys its subjects cannot be checked
+against releases before it. In Python: `check_release` and `record_release` in
+`meds_summary_stats.cohort.release`.
 
 ## Status
 
