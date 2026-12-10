@@ -281,6 +281,57 @@ Subject IDs are compared as they are, so a dataset version that re-keys its subj
 against releases before it. In Python: `check_release` and `record_release` in
 `meds_summary_stats.cohort.release`.
 
+## Publishing: what may leave the secure side
+
+Cohort stats files are built to be published, but only under the conditions below. This is statistical
+disclosure control, not differential privacy or a HIPAA expert determination: each data source's use
+agreement still decides whether aggregate statistics may be published at all.
+
+**Publishable:**
+
+- **Files extracted with the default thresholds**, released as a batch that passed
+    `check_MEDS_cohort_release`: every task for one dataset version, checked against each other, the
+    dataset, and the ledger of earlier releases.
+- **Anything computed only from published files**: `contrast_MEDS_populations` tables,
+    `check_MEDS_cohort_against_dataset` and `compare_MEDS_cohort_stats` reports, and
+    `check_MEDS_cohort_stats` freshness reports. They read nothing the files do not already publish.
+- **Files from open datasets** (the MIMIC-IV and eICU demos), with any thresholds. That is the only
+    reason [`unprotected.json`](cohort-examples/eicu_demo/unprotected.json) can be shown.
+
+**Never published:**
+
+- **The label files.** They hold subject IDs and prediction times.
+- **The release ledger.** It holds subject IDs; keep it with the data, under the same access rules.
+- **A file from a restricted dataset with any protection lowered**: `--min-cell-size`,
+    `--min-outcome-cell-size`, `--min-numeric-cell-size` or `--min-cohort-size` below the default, or
+    `--round-counts 1`. Not even for a test.
+- **Both cohorts of a pair the release check flags.** Release one of them, or neither.
+- **A file extracted outside the release batch**, such as a one-off extraction shared in an issue, a
+    chat or a paper. Each one is a new pair to subtract from the published files, and the ledger never
+    saw it.
+
+**Known gaps.** The rules bound differencing between related files; they do not prevent it:
+
+- Two files differing by `k` subjects give back those subjects' mean to about `std / k`, and show which
+    quantile band they fall in. The release check keeps the files of one dataset at least
+    `min_cell_size` subjects apart, but cannot see files published by others or across a re-keying of
+    subject IDs. See [#41](https://github.com/Medical-Event-Data-Standard/meds_summary_stats/issues/41) for coarser rounding.
+- A rounded count still changes in about one case in five when a few subjects differ, and then shows
+    which cell they are in. See [#42](https://github.com/Medical-Event-Data-Standard/meds_summary_stats/issues/42) for perturbing counts instead.
+- Dataset documents (the ETL baselines) publish exact counts, so two successive baselines that differ
+    by one withdrawn subject give that subject's death status and data years back. Regenerate them once
+    per ETL release, not for every pull request.
+
+**A release, step by step:**
+
+1. Extract every task for the dataset version with the default thresholds.
+2. Run `check_MEDS_cohort_release` over all of them with `--ledger`. Hold back conflicting cohorts, then
+    run it again with `--record`.
+3. Run `check_MEDS_cohort_against_dataset` against the ETL's published dataset file, to confirm the
+    cohorts come from that build.
+4. Publish the stats files, and any contrast tables made from them. Keep the labels and the ledger on
+    the secure side.
+
 ## Status
 
 Not yet done: a run on a full dataset (so far only synthetic cohorts and the open MIMIC-IV and eICU demos),
