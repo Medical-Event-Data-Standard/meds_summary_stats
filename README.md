@@ -61,6 +61,9 @@ check_MEDS_cohort_release task_a=labels_a/ task_b=labels_b/ --meds-dir meds/ --l
 contrast_MEDS_populations dataset.json stats.json other_cohort.json                           # a Table 1 with SMDs
 ```
 
+Before publishing any cohort file, read ["Publishing" in `docs/cohort-stats.md`](docs/cohort-stats.md#publishing-what-may-leave-the-secure-side):
+what may leave the secure side, what never may, and the release steps.
+
 [`docs/contrast.md`](docs/contrast.md) describes the contrast: any mix of dataset and cohort files, side by side.
 
 ## A worked example
