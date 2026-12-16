@@ -154,3 +154,120 @@ def truth_cells(raw: pl.DataFrame, key: str) -> dict[str, tuple[int, int, int]]:
         )
         for (name,), part in raw.group_by(key)
     }
+
+
+#: Death before discharge, from 24 hours after admission: the window ends on discharge or death.
+UNTIL_DISCHARGE = """
+predicates:
+  admission: {code: HOSPITAL_ADMISSION}
+  discharge: {code: HOSPITAL_DISCHARGE}
+  death: {code: MEDS_DEATH}
+  discharge_or_death: {expr: "or(discharge, death)"}
+trigger: admission
+windows:
+  input:
+    start: null
+    end: trigger + 24h
+    start_inclusive: true
+    end_inclusive: true
+    index_timestamp: end
+  target:
+    start: input.end
+    end: start -> discharge_or_death
+    start_inclusive: false
+    end_inclusive: true
+    label: death
+"""
+
+#: Death within a fixed 60 days of the prediction, with the codes left to a predicates file, as MEDS-DEV does.
+FIXED_60D = """
+predicates:
+  admission: ???
+  death: ???
+trigger: admission
+windows:
+  input:
+    start: null
+    end: trigger + 24h
+    start_inclusive: true
+    end_inclusive: true
+    index_timestamp: end
+  target:
+    start: input.end
+    end: start + 60d
+    start_inclusive: false
+    end_inclusive: true
+    label: death
+"""
+
+PREDICATES = """
+predicates:
+  admission: {code: HOSPITAL_ADMISSION}
+  death: {code: MEDS_DEATH}
+"""
+
+
+def build_admissions(
+    root: Path, n_subjects: int, prevalence: float, seed: int = 0
+) -> tuple[Path, Path, pl.DataFrame]:
+    """A MEDS root of one admission per subject and its labels for ``UNTIL_DISCHARGE``, plus the truth.
+
+    The prediction is 24 hours after admission; the subject then either dies (a positive) or is discharged
+    (a negative), and ``end`` in the returned frame is when.
+
+    Deaths fall within 1 to 14 days of the prediction and discharges within 1 to 40 days, so all of the
+    fixed task's positives happen in the first two weeks of its 60-day window.
+    """
+    rng = random.Random(seed)
+    names = ("train", "tuning", "held_out")
+    rows, truth = [], []
+    for i in range(n_subjects):
+        subject = ID_OFFSET + i
+        split = rng.choices(names, (0.7, 0.15, 0.15))[0]
+        admitted = datetime(2015, 1, 1) + timedelta(days=rng.randrange(1000), minutes=rng.randrange(1440))
+        predicted = admitted + timedelta(hours=24)
+        dies = rng.random() < prevalence
+        days = rng.uniform(1, 14) if dies else rng.uniform(1, 40)
+        end = (predicted + timedelta(days=days)).replace(microsecond=0)
+        rows += [
+            {"subject_id": subject, "time": admitted, "code": "HOSPITAL_ADMISSION", "split": split},
+            {"subject_id": subject, "time": admitted + timedelta(hours=1), "code": "LAB//A", "split": split},
+            {
+                "subject_id": subject,
+                "time": end,
+                "code": "MEDS_DEATH" if dies else "HOSPITAL_DISCHARGE",
+                "split": split,
+            },
+        ]
+        truth.append(
+            {
+                "subject_id": subject,
+                "prediction_time": predicted,
+                "boolean_value": dies,
+                "split": split,
+                "end": end,
+            }
+        )
+    truth = pl.DataFrame(truth)
+    events = pl.DataFrame(
+        rows,
+        schema={"subject_id": pl.Int64, "time": pl.Datetime("us"), "code": pl.String, "split": pl.String},
+    )
+    labels_dir, meds_dir = root / "labels", root / "meds"
+    (meds_dir / "metadata").mkdir(parents=True)
+    for name in names:
+        part = truth.filter(pl.col("split") == name)
+        if part.height:
+            (labels_dir / name).mkdir(parents=True)
+            part.select("subject_id", "prediction_time", "boolean_value").write_parquet(
+                labels_dir / name / "0.parquet"
+            )
+            (meds_dir / "data" / name).mkdir(parents=True)
+            events.filter(pl.col("split") == name).drop("split").sort("subject_id", "time").write_parquet(
+                meds_dir / "data" / name / "0.parquet"
+            )
+    truth.select("subject_id", "split").write_parquet(meds_dir / "metadata" / "subject_splits.parquet")
+    (meds_dir / "metadata" / "dataset.json").write_text(
+        json.dumps({"dataset_name": "synthetic", "dataset_version": "1.0"})
+    )
+    return labels_dir, meds_dir, truth

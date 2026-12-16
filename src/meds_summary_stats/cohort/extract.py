@@ -38,6 +38,7 @@ from .demographics import (
     assign_categories,
     validate_demographics,
 )
+from .label_timing import EVENT_TIME, label_event_times, load_task
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -342,6 +343,73 @@ def _temporal_blocks(
     return age, history, quality
 
 
+def _timing_cell(frame: pl.DataFrame, cfg: CohortConfig, show_positive: bool) -> dict[str, Any]:
+    """The days to the label event over all of ``frame``'s samples, and over its positives when allowed."""
+
+    def days(part: pl.DataFrame) -> dict[str, Any]:
+        return rounded_distribution(part["days"], cfg, n_subjects=part["subject_id"].n_unique())
+
+    positive = frame.filter(pl.col("boolean_value"))
+    return {
+        "all": days(frame),
+        "positive": days(positive) if show_positive else {"suppressed": True},
+    }
+
+
+def _label_timing(
+    df: pl.DataFrame,
+    events: pl.DataFrame,
+    assignment: pl.DataFrame | None,
+    by_split: Mapping[str, Any] | None,
+    cfg: CohortConfig,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """The ``time_to_label_event`` block and its quality counters.
+
+    Each label row is matched to the sample ACES produced for the same subject, prediction time and label.
+    A sample's time is the days from its prediction to its label-defining event (see ``label_timing``).
+    Positives are summarized only where the outcome itself may be shown: in the cohort when
+    ``outcome_reportable``, and in a split only when ``by_split`` shows that split's outcome. A split
+    ``by_split`` leaves out is left out here too, so its size does not reappear as a distribution's ``n``.
+    """
+    key = ["subject_id", "prediction_time", "boolean_value"]
+    events = (
+        events.filter(pl.col(EVENT_TIME).is_not_null())
+        .with_columns(
+            pl.col("subject_id").cast(df.schema["subject_id"]),
+            pl.col("prediction_time", EVENT_TIME).cast(df.schema["prediction_time"]),
+        )
+        .sort(EVENT_TIME)
+        .unique(key, keep="first", maintain_order=True)
+    )
+    labeled = df.filter(pl.col("prediction_time").is_not_null() & pl.col("boolean_value").is_not_null())
+    matched = labeled.join(events, on=key, how="inner").with_columns(
+        ((pl.col(EVENT_TIME) - pl.col("prediction_time")).dt.total_seconds() / _SECONDS_PER_DAY).alias("days")
+    )
+    quality = {
+        "n_samples_without_label_event": labeled.height - matched.height,
+        "n_samples_with_label_event_before_prediction": matched.filter(pl.col("days") < 0).height,
+    }
+
+    block: dict[str, Any] = {
+        "present": True,
+        "days": _timing_cell(matched, cfg, outcome_reportable(_raw_cell(matched), cfg)),
+    }
+    if assignment is not None and by_split is not None:
+        split_frame = matched.join(assignment, on="subject_id", how="left").with_columns(
+            pl.col("split").fill_null(UNASSIGNED)
+        )
+        block["by_split"] = {
+            str(name): _timing_cell(
+                part,
+                cfg,
+                "prevalence" in by_split[str(name)] and outcome_reportable(_raw_cell(part), cfg),
+            )
+            for (name,), part in sorted(split_frame.group_by("split"), key=lambda kv: str(kv[0][0]))
+            if str(name) in by_split
+        }
+    return block, quality
+
+
 #: The ``counts`` field that, with ``PER_SUBJECT_MEASURES``, mirrors the dataset document.
 DEATH_COUNT = "n_subjects_with_death"
 
@@ -404,6 +472,8 @@ def extract_cohort_stats(
     task_config: str | Path | None = None,
     task_name: str | None = None,
     demographics: Mapping[str, Any] | None = None,
+    label_timing: bool = False,
+    predicates: str | Path | None = None,
 ) -> dict[str, Any]:
     """Summarizes a cohort as a JSON-serializable document of suppressed, rounded aggregates.
 
@@ -423,11 +493,17 @@ def extract_cohort_stats(
             Subjects with no mapped code, or with codes for two categories, are pooled under
             ``<other>``. The codes are never written out. If omitted, sex is read with the
             predicates MEDS-DEV tasks use; pass ``{}`` for no demographics at all.
+        label_timing: Also measure the days from each prediction to its label-defining event: the
+            outcome for a positive, the end of its label window for a negative. This runs ACES over the
+            data with ``task_config`` (it needs the ``aces`` extra) and fills ``time_to_label_event``.
+        predicates: A dataset's ACES predicates file, filling the ``???`` predicates of ``task_config``,
+            as MEDS-DEV tasks leave them. Only read with ``label_timing``.
 
     Raises:
         CohortTooSmallError: The cohort has fewer than ``cfg.min_cohort_size`` subjects.
         MissingDatasetVersionError: No dataset version is available.
         SubjectSpansShardsError: A cohort subject has rows in more than one data shard.
+        ValueError: ``label_timing`` without a ``task_config``.
 
     Examples:
         >>> import tempfile
@@ -479,6 +555,9 @@ def extract_cohort_stats(
         (min_cohort_size); no statistics are emitted.
     """
     cfg = cfg or CohortConfig()
+    if label_timing and task_config is None:
+        raise ValueError("label_timing needs the task configuration (task_config) the labels came from.")
+    task_spec = load_task(task_config, predicates) if label_timing else None
     mapping = validate_demographics(DEFAULT_DEMOGRAPHICS if demographics is None else demographics)
     labels, meds_dir = Path(labels), Path(meds_dir)
     dataset, task = _provenance(
@@ -515,6 +594,7 @@ def extract_cohort_stats(
 
     splits_fp = meds_dir / "metadata" / "subject_splits.parquet"
     splits: dict[str, Any] = {"present": splits_fp.is_file()}
+    assignment = None
     if splits["present"]:
         assignment = pl.read_parquet(splits_fp, columns=["subject_id", "split"]).unique("subject_id")
         by_split = df.join(assignment, on="subject_id", how="left").with_columns(
@@ -528,6 +608,13 @@ def extract_cohort_stats(
     age, history, temporal_quality = _temporal_blocks(df, meds_dir, cfg)
     if history["present"]:
         history.update(_history_volume(df, meds_dir, cfg))
+
+    timing: dict[str, Any] = {"present": False}
+    timing_quality: dict[str, int] = {}
+    if task_spec is not None:
+        timing, timing_quality = _label_timing(
+            df, label_event_times(task_spec, meds_dir), assignment, splits.get("by_split"), cfg
+        )
 
     per_subject = df.group_by("subject_id").agg(pl.len().alias("n_samples"))
     duplicates = df.height - df.select("subject_id", "prediction_time").n_unique()
@@ -545,6 +632,7 @@ def extract_cohort_stats(
         "per_subject": {"n_samples": rounded_distribution(per_subject["n_samples"], cfg), **measures},
         "age_at_prediction": age,
         "history": history,
+        "time_to_label_event": timing,
         "time": {"by_year": keyed_outcome_cells(_cells(by_year, "year"), cfg)},
         "demographics": _demographic_blocks(df, meds_dir, mapping, cfg),
         "quality": small_counts(
@@ -552,6 +640,7 @@ def extract_cohort_stats(
                 "n_duplicate_samples": duplicates,
                 "n_null_prediction_time": df["prediction_time"].null_count(),
                 **temporal_quality,
+                **timing_quality,
             },
             cfg,
         ),

@@ -24,8 +24,14 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-  "pre-commit<5", "ruff", "pytest", "pytest-cov", "pretty-print-directory",
-  "hypothesis", "yaml-to-disk", "meds-testing-helpers",
+  "pre-commit<5",
+  "ruff",
+  "pytest",
+  "pytest-cov",
+  "pretty-print-directory",
+  "hypothesis",
+  "yaml-to-disk",
+  "meds-testing-helpers",
   # Only used by doctests that need to control parquet dtypes precisely; polars reads and writes
   # parquet without it, so it is not a runtime dependency of the package.
   "pyarrow",
@@ -34,12 +40,19 @@ dev = [
   # additional_dependencies) gives a single source of truth and keeps local
   # `uv run mdformat ...` runs consistent with CI pre-commit runs.
   "shfmt-py==4.2.0",
+  # The `aces` extra, so the label-timing tests run on a plain `uv sync`, as CI does.
+  "es-aces>=0.8.2",
+  "omegaconf>=2.3.1",
 ]
 docs = []
 
 [tool.setuptools_scm] # Required for setuptools-scm to work, even if empty
 
 [project.optional-dependencies]
+aces = [
+    "es-aces>=0.8.2",
+    "omegaconf>=2.3.1",
+]
 
 [project.scripts]
 extract_MEDS_summary_stats = "meds_summary_stats.cli:extract_main"
