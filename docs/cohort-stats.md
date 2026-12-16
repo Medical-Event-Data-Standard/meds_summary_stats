@@ -39,19 +39,19 @@ stats["splits"]["by_split"]["held_out"]
 
 ## What it emits
 
-| Block                 | Contents                                                                                                  |
-| --------------------- | --------------------------------------------------------------------------------------------------------- |
-| `counts`              | samples, subjects, positives, prevalence, subject-level prevalence; subjects with a recorded death        |
-| `splits.by_split`     | the same per split                                                                                        |
-| `age_at_prediction`   | moments, quantiles, and a table by fixed age bin (`0-17`, `18-29`, by decade, `90+`)                      |
-| `history`             | days from first event to prediction; measurements, events and distinct codes before each prediction       |
-| `time_to_label_event` | days from prediction to the label-defining event, over all samples and over positives; per split (opt-in) |
-| `time.by_year`        | a table by prediction year, as recorded (shifted years on a date-shifted source)                          |
-| `demographics`        | a table by category for each mapped attribute; sex by default                                             |
-| `per_subject`         | samples per subject; and the dataset document's per-subject measures over the cohort's subjects           |
-| `quality`             | duplicate samples, null prediction times, predictions before birth or with no history                     |
-| `dataset`, `task`     | dataset name and version, ETL and MEDS versions; task name and a sha256 of the task YAML                  |
-| `layout`, `config`    | label columns and shard count; the thresholds the file was extracted with                                 |
+| Block                 | Contents                                                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `counts`              | samples, subjects, positives, prevalence, subject-level prevalence; subjects with a recorded death                                                     |
+| `splits.by_split`     | the same per split                                                                                                                                     |
+| `age_at_prediction`   | moments, quantiles, and a table by fixed age bin (`0-17`, `18-29`, by decade, `90+`)                                                                   |
+| `history`             | days from first event to prediction; measurements, events and distinct codes before each prediction                                                    |
+| `time_to_label_event` | days from prediction to the label-defining event (all samples, positives, per split) and to the label window's bounds, from the labels' timing columns |
+| `time.by_year`        | a table by prediction year, as recorded (shifted years on a date-shifted source)                                                                       |
+| `demographics`        | a table by category for each mapped attribute; sex by default                                                                                          |
+| `per_subject`         | samples per subject; and the dataset document's per-subject measures over the cohort's subjects                                                        |
+| `quality`             | duplicate samples, null prediction times, predictions before birth or with no history                                                                  |
+| `dataset`, `task`     | dataset name and version, ETL and MEDS versions; task name and a sha256 of the task YAML                                                               |
+| `layout`, `config`    | label columns and shard count; the thresholds the file was extracted with                                                                              |
 
 Every table has samples, subjects, positives and prevalence per cell. A sample's history is its
 subject's rows at or before the prediction time, plus their static rows: nothing after the
@@ -61,34 +61,32 @@ prediction is counted.
 
 A task's label window, as its configuration defines it, can be much longer than the time in which its
 outcomes happen. A task whose window runs for a year may see every positive in its first month, and a model
-that is good at the next month and poor after it looks fine on such a task. `--time-to-label-event` measures
-the realized time instead, as days from each prediction to the event that settled its label:
+that is good at the next month and poor after it looks fine on such a task. The `time_to_label_event` block
+measures the realized time instead: days from each prediction to the event that settled its label.
 
-- for a **positive**, the first event in its label window that matches the label predicate: the outcome;
-- for a **negative**, the end of its label window: the last moment the outcome could still have made it
-    positive. For a window that ends on an event (`start -> discharge_or_death`) that is the event; for a
-    fixed window (`start + 30d`) it is the fixed end.
+It is read from the optional label timing columns of the MEDS label schema, durations from the prediction
+time that labelers such as ACES write when they know them:
 
-`days.all` summarizes every sample, and `days.positive` the positives alone; `by_split` repeats both per
-split, so `by_split.train` describes the training distribution. A label file holds neither time, so they
-are recovered by running [ACES](https://github.com/justin13601/ACES) with the task configuration, one data
-shard at a time. This needs the `aces` extra, and the dataset's predicates file when the task leaves its
-predicates as `???`, as MEDS-DEV tasks do:
+| Column                       | Meaning                                                                   |
+| ---------------------------- | ------------------------------------------------------------------------- |
+| `time_to_label_event`        | to the event that determined the label; null for a negative               |
+| `time_to_label_window_start` | to the start of the window the label was assessed over                    |
+| `time_to_label_window_end`   | to its end: for a negative, the last moment the outcome could still occur |
 
-```bash
-pip install "meds_summary_stats[aces]"
-extract_MEDS_cohort_stats labels/ meds/ -o stats.json --task-config task.yaml \
-	--predicates datasets/MIMIC-IV/predicates.yaml --time-to-label-event
-```
+A sample's `days` is its label event for a positive, and the end of its label window for a negative. For a
+window that ends on an event (`start -> discharge_or_death`), that is the event; for a fixed window
+(`start + 30d`), the fixed end. `days.all` summarizes every sample and `days.positive` the positives alone;
+`by_split` repeats both per split, so `by_split.train` describes the training distribution.
+`window_start_days` and `window_end_days` summarize the label window's bounds over every sample.
 
-Each label row is matched to the sample ACES produces for the same subject, prediction time and label. Rows
-it does not reproduce, as when the labels came from another version of the task, are left out and counted
-in `quality.n_samples_without_label_event`. `quality.n_samples_with_label_event_before_prediction` counts
-samples whose label was settled before their prediction time, which is label leakage in the task.
+Label files without the columns give `{"present": false}`. Samples without a time (a positive whose label
+event is unknown, or a label file without the columns) are counted in
+`quality.n_samples_without_label_timing`. `quality.n_samples_with_label_event_before_prediction` counts
+samples settled before their prediction time, which is label leakage in the task.
 
-Positives are summarized only where the outcome itself may be shown (rule 3 below): in the cohort when
-its prevalence is reported, and in a split only when the split's is. A split the splits table leaves out is
-left out here too. Both distributions follow rule 6 like every other.
+Positives are summarized only where the outcome itself may be shown (rule 3 of the contract below): in the
+cohort when its prevalence is reported, and in a split only when the split's is. A split the splits table
+leaves out is left out here too. Every distribution follows rule 6.
 
 ### Demographics
 

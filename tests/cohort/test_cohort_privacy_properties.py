@@ -7,8 +7,7 @@ import tempfile
 from pathlib import Path
 
 import polars as pl
-import pytest
-from cohort_helpers import UNTIL_DISCHARGE, build_admissions, build_cohort, truth_cells
+from cohort_helpers import build_admissions, build_cohort, truth_cells
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -115,11 +114,9 @@ def test_dataset_measures_never_isolate_the_subjects_outside_the_cohort(n_subjec
 @given(n_subjects=st.integers(20, 400), prevalence=st.floats(0.0, 1.0), seed=st.integers(0, 10_000))
 def test_time_to_label_event_shows_positives_only_with_the_outcome(n_subjects, prevalence, seed):
     """Positives' times are summarized only where their outcome is shown, and never as an extreme."""
-    pytest.importorskip("aces")
     with tempfile.TemporaryDirectory() as d:
         labels, meds, raw = build_admissions(Path(d), n_subjects=n_subjects, prevalence=prevalence, seed=seed)
-        (Path(d) / "task.yaml").write_text(UNTIL_DISCHARGE)
-        stats = extract_cohort_stats(labels, meds, CFG, task_config=Path(d) / "task.yaml", label_timing=True)
+        stats = extract_cohort_stats(labels, meds, CFG)
     block = stats["time_to_label_event"]
     blob = json.dumps(block)
     assert not any(str(s) in blob for s in raw["subject_id"].unique())

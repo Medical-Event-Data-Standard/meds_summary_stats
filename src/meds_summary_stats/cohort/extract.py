@@ -38,13 +38,16 @@ from .demographics import (
     assign_categories,
     validate_demographics,
 )
-from .label_timing import EVENT_TIME, label_event_times, load_task
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
 #: Columns of the MEDS label schema this version reads.
 LABEL_COLUMNS = ("subject_id", "prediction_time", "boolean_value")
+
+#: Optional columns of the MEDS label schema, read when present: durations from each prediction time to the
+#: event that settled its label (null for a negative), and to the start and end of its label window.
+LABEL_TIMING_COLUMNS = ("time_to_label_event", "time_to_label_window_start", "time_to_label_window_end")
 
 #: Fields of ``metadata/dataset.json`` copied into the ``dataset`` block.
 DATASET_FIELDS = ("dataset_name", "dataset_version", "etl_name", "etl_version", "meds_version")
@@ -99,7 +102,12 @@ def _read_labels(files: list[Path]) -> pl.DataFrame:
     missing = [c for c in LABEL_COLUMNS if c not in schema]
     if missing:
         raise ValueError(f"Label files lack required columns {missing}; found {sorted(schema)}")
-    return pl.concat([pl.read_parquet(fp, columns=list(LABEL_COLUMNS)) for fp in files])
+    parts = []
+    for fp in files:
+        timing = [c for c in LABEL_TIMING_COLUMNS if c in pl.read_parquet_schema(fp)]
+        parts.append(pl.read_parquet(fp, columns=[*LABEL_COLUMNS, *timing]))
+    # A file without the timing columns contributes nulls to them.
+    return pl.concat(parts, how="diagonal_relaxed")
 
 
 def _raw_cell(frame: pl.DataFrame) -> dict[str, int]:
@@ -347,6 +355,7 @@ def _timing_cell(frame: pl.DataFrame, cfg: CohortConfig, show_positive: bool) ->
     """The days to the label event over all of ``frame``'s samples, and over its positives when allowed."""
 
     def days(part: pl.DataFrame) -> dict[str, Any]:
+        part = part.filter(pl.col("days").is_not_null())
         return rounded_distribution(part["days"], cfg, n_subjects=part["subject_id"].n_unique())
 
     positive = frame.filter(pl.col("boolean_value"))
@@ -356,46 +365,56 @@ def _timing_cell(frame: pl.DataFrame, cfg: CohortConfig, show_positive: bool) ->
     }
 
 
+def _in_days(column: str) -> pl.Expr:
+    return pl.col(column).dt.total_microseconds() / (_SECONDS_PER_DAY * 1_000_000)
+
+
 def _label_timing(
     df: pl.DataFrame,
-    events: pl.DataFrame,
     assignment: pl.DataFrame | None,
     by_split: Mapping[str, Any] | None,
     cfg: CohortConfig,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """The ``time_to_label_event`` block and its quality counters.
+    """The ``time_to_label_event`` block and its quality counters, from the label files' timing columns.
 
-    Each label row is matched to the sample ACES produced for the same subject, prediction time and label.
-    A sample's time is the days from its prediction to its label-defining event (see ``label_timing``).
-    Positives are summarized only where the outcome itself may be shown: in the cohort when
-    ``outcome_reportable``, and in a split only when ``by_split`` shows that split's outcome. A split
-    ``by_split`` leaves out is left out here too, so its size does not reappear as a distribution's ``n``.
+    A sample's ``days`` is the time from its prediction to the event that settled its label: the label event
+    for a positive, the end of its label window for a negative. Positives are summarized only where the
+    outcome itself may be shown: in the cohort when ``outcome_reportable``, and in a split only when
+    ``by_split`` shows that split's outcome. A split ``by_split`` leaves out is left out here too, so its size
+    does not reappear as a distribution's ``n``.
     """
-    key = ["subject_id", "prediction_time", "boolean_value"]
-    events = (
-        events.filter(pl.col(EVENT_TIME).is_not_null())
-        .with_columns(
-            pl.col("subject_id").cast(df.schema["subject_id"]),
-            pl.col("prediction_time", EVENT_TIME).cast(df.schema["prediction_time"]),
-        )
-        .sort(EVENT_TIME)
-        .unique(key, keep="first", maintain_order=True)
+    if not any(c in df.columns for c in LABEL_TIMING_COLUMNS):
+        return {"present": False}, {}
+    df = df.with_columns(
+        pl.col(c).cast(pl.Duration("us")) if c in df.columns else pl.lit(None, pl.Duration("us")).alias(c)
+        for c in LABEL_TIMING_COLUMNS
     )
     labeled = df.filter(pl.col("prediction_time").is_not_null() & pl.col("boolean_value").is_not_null())
-    matched = labeled.join(events, on=key, how="inner").with_columns(
-        ((pl.col(EVENT_TIME) - pl.col("prediction_time")).dt.total_seconds() / _SECONDS_PER_DAY).alias("days")
+    frame = labeled.with_columns(
+        pl.when(pl.col("boolean_value"))
+        .then(_in_days("time_to_label_event"))
+        .otherwise(_in_days("time_to_label_window_end"))
+        .alias("days"),
+        _in_days("time_to_label_window_start").alias("window_start_days"),
+        _in_days("time_to_label_window_end").alias("window_end_days"),
     )
     quality = {
-        "n_samples_without_label_event": labeled.height - matched.height,
-        "n_samples_with_label_event_before_prediction": matched.filter(pl.col("days") < 0).height,
+        "n_samples_without_label_timing": frame.filter(pl.col("days").is_null()).height,
+        "n_samples_with_label_event_before_prediction": frame.filter(pl.col("days") < 0).height,
     }
+
+    def window(column: str) -> dict[str, Any]:
+        part = frame.filter(pl.col(column).is_not_null())
+        return rounded_distribution(part[column], cfg, n_subjects=part["subject_id"].n_unique())
 
     block: dict[str, Any] = {
         "present": True,
-        "days": _timing_cell(matched, cfg, outcome_reportable(_raw_cell(matched), cfg)),
+        "days": _timing_cell(frame, cfg, outcome_reportable(_raw_cell(frame), cfg)),
+        "window_start_days": window("window_start_days"),
+        "window_end_days": window("window_end_days"),
     }
     if assignment is not None and by_split is not None:
-        split_frame = matched.join(assignment, on="subject_id", how="left").with_columns(
+        split_frame = frame.join(assignment, on="subject_id", how="left").with_columns(
             pl.col("split").fill_null(UNASSIGNED)
         )
         block["by_split"] = {
@@ -472,13 +491,13 @@ def extract_cohort_stats(
     task_config: str | Path | None = None,
     task_name: str | None = None,
     demographics: Mapping[str, Any] | None = None,
-    label_timing: bool = False,
-    predicates: str | Path | None = None,
 ) -> dict[str, Any]:
     """Summarizes a cohort as a JSON-serializable document of suppressed, rounded aggregates.
 
     Args:
-        labels: A directory of MEDS label parquet files (searched recursively), or one such file.
+        labels: A directory of MEDS label parquet files (searched recursively), or one such file. Their
+            optional label timing columns (``time_to_label_event``, ``time_to_label_window_start``,
+            ``time_to_label_window_end``), when present, fill ``time_to_label_event``.
         meds_dir: The MEDS dataset root the labels were extracted from. Its
             ``metadata/subject_splits.parquet`` assigns splits, its ``metadata/dataset.json``
             supplies provenance, and its ``data`` shards give each subject's birth and first event,
@@ -493,17 +512,11 @@ def extract_cohort_stats(
             Subjects with no mapped code, or with codes for two categories, are pooled under
             ``<other>``. The codes are never written out. If omitted, sex is read with the
             predicates MEDS-DEV tasks use; pass ``{}`` for no demographics at all.
-        label_timing: Also measure the days from each prediction to its label-defining event: the
-            outcome for a positive, the end of its label window for a negative. This runs ACES over the
-            data with ``task_config`` (it needs the ``aces`` extra) and fills ``time_to_label_event``.
-        predicates: A dataset's ACES predicates file, filling the ``???`` predicates of ``task_config``,
-            as MEDS-DEV tasks leave them. Only read with ``label_timing``.
 
     Raises:
         CohortTooSmallError: The cohort has fewer than ``cfg.min_cohort_size`` subjects.
         MissingDatasetVersionError: No dataset version is available.
         SubjectSpansShardsError: A cohort subject has rows in more than one data shard.
-        ValueError: ``label_timing`` without a ``task_config``.
 
     Examples:
         >>> import tempfile
@@ -555,9 +568,6 @@ def extract_cohort_stats(
         (min_cohort_size); no statistics are emitted.
     """
     cfg = cfg or CohortConfig()
-    if label_timing and task_config is None:
-        raise ValueError("label_timing needs the task configuration (task_config) the labels came from.")
-    task_spec = load_task(task_config, predicates) if label_timing else None
     mapping = validate_demographics(DEFAULT_DEMOGRAPHICS if demographics is None else demographics)
     labels, meds_dir = Path(labels), Path(meds_dir)
     dataset, task = _provenance(
@@ -609,12 +619,7 @@ def extract_cohort_stats(
     if history["present"]:
         history.update(_history_volume(df, meds_dir, cfg))
 
-    timing: dict[str, Any] = {"present": False}
-    timing_quality: dict[str, int] = {}
-    if task_spec is not None:
-        timing, timing_quality = _label_timing(
-            df, label_event_times(task_spec, meds_dir), assignment, splits.get("by_split"), cfg
-        )
+    timing, timing_quality = _label_timing(df, assignment, splits.get("by_split"), cfg)
 
     per_subject = df.group_by("subject_id").agg(pl.len().alias("n_samples"))
     duplicates = df.height - df.select("subject_id", "prediction_time").n_unique()

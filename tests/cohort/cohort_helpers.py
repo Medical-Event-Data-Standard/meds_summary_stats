@@ -156,67 +156,23 @@ def truth_cells(raw: pl.DataFrame, key: str) -> dict[str, tuple[int, int, int]]:
     }
 
 
-#: Death before discharge, from 24 hours after admission: the window ends on discharge or death.
-UNTIL_DISCHARGE = """
-predicates:
-  admission: {code: HOSPITAL_ADMISSION}
-  discharge: {code: HOSPITAL_DISCHARGE}
-  death: {code: MEDS_DEATH}
-  discharge_or_death: {expr: "or(discharge, death)"}
-trigger: admission
-windows:
-  input:
-    start: null
-    end: trigger + 24h
-    start_inclusive: true
-    end_inclusive: true
-    index_timestamp: end
-  target:
-    start: input.end
-    end: start -> discharge_or_death
-    start_inclusive: false
-    end_inclusive: true
-    label: death
-"""
-
-#: Death within a fixed 60 days of the prediction, with the codes left to a predicates file, as MEDS-DEV does.
-FIXED_60D = """
-predicates:
-  admission: ???
-  death: ???
-trigger: admission
-windows:
-  input:
-    start: null
-    end: trigger + 24h
-    start_inclusive: true
-    end_inclusive: true
-    index_timestamp: end
-  target:
-    start: input.end
-    end: start + 60d
-    start_inclusive: false
-    end_inclusive: true
-    label: death
-"""
-
-PREDICATES = """
-predicates:
-  admission: {code: HOSPITAL_ADMISSION}
-  death: {code: MEDS_DEATH}
-"""
-
-
 def build_admissions(
-    root: Path, n_subjects: int, prevalence: float, seed: int = 0
+    root: Path,
+    n_subjects: int,
+    prevalence: float,
+    seed: int = 0,
+    window_days: float | None = None,
+    timing: bool = True,
 ) -> tuple[Path, Path, pl.DataFrame]:
-    """A MEDS root of one admission per subject and its labels for ``UNTIL_DISCHARGE``, plus the truth.
+    """A MEDS root of one admission per subject and its labels for in-hospital death, plus the truth.
 
-    The prediction is 24 hours after admission; the subject then either dies (a positive) or is discharged
-    (a negative), and ``end`` in the returned frame is when.
+    The prediction is 24 hours after admission, which is where the label window starts; the subject then
+    either dies (a positive) or is discharged (a negative), and ``end`` in the returned frame is when. The
+    window ends there too, or ``window_days`` after the prediction for a fixed window. Deaths fall within 1
+    to 14 days of the prediction and discharges within 1 to 40 days, so a 60-day window has all of its
+    positives in its first two weeks.
 
-    Deaths fall within 1 to 14 days of the prediction and discharges within 1 to 40 days, so all of the
-    fixed task's positives happen in the first two weeks of its 60-day window.
+    With ``timing``, the labels carry the MEDS label timing columns, as a labeler that tracks them writes.
     """
     rng = random.Random(seed)
     names = ("train", "tuning", "held_out")
@@ -259,9 +215,16 @@ def build_admissions(
         part = truth.filter(pl.col("split") == name)
         if part.height:
             (labels_dir / name).mkdir(parents=True)
-            part.select("subject_id", "prediction_time", "boolean_value").write_parquet(
-                labels_dir / name / "0.parquet"
-            )
+            to_end = pl.col("end") - pl.col("prediction_time")
+            window_end = to_end if window_days is None else pl.lit(timedelta(days=window_days))
+            columns = [
+                pl.when(pl.col("boolean_value")).then(to_end).alias("time_to_label_event"),
+                pl.lit(timedelta(0)).alias("time_to_label_window_start"),
+                window_end.alias("time_to_label_window_end"),
+            ]
+            part.select(
+                "subject_id", "prediction_time", "boolean_value", *(columns if timing else [])
+            ).write_parquet(labels_dir / name / "0.parquet")
             (meds_dir / "data" / name).mkdir(parents=True)
             events.filter(pl.col("split") == name).drop("split").sort("subject_id", "time").write_parquet(
                 meds_dir / "data" / name / "0.parquet"

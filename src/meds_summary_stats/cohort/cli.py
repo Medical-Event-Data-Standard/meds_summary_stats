@@ -16,7 +16,6 @@ from .extract import (
     read_cohort_stats,
     write_cohort_stats,
 )
-from .label_timing import LabelTimingUnavailableError
 from .store import check_freshness, stats_path
 
 
@@ -36,19 +35,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--task-config",
-        help="The task definition file (e.g. an ACES task YAML). Its sha256 is recorded; with "
-        "--time-to-label-event it is also run with ACES.",
-    )
-    parser.add_argument(
-        "--time-to-label-event",
-        action="store_true",
-        help="Also measure the days from each prediction to its label-defining event (the outcome for a "
-        "positive, the end of its label window for a negative), by running ACES with --task-config. Needs "
-        'the "aces" extra.',
-    )
-    parser.add_argument(
-        "--predicates",
-        help="The dataset's ACES predicates file, filling the task's ??? predicates (as in MEDS-DEV).",
+        help="The task definition file (e.g. an ACES task YAML); only its sha256 is recorded.",
     )
     parser.add_argument("--task-name", help="Task name; defaults to the task config's file stem.")
     demographics = parser.add_mutually_exclusive_group()
@@ -102,10 +89,8 @@ def extract_main(argv: list[str] | None = None) -> int:
             task_config=args.task_config,
             task_name=args.task_name,
             demographics=demographics,
-            label_timing=args.time_to_label_event,
-            predicates=args.predicates,
         )
-    except (CohortTooSmallError, MissingDatasetVersionError, LabelTimingUnavailableError) as e:
+    except (CohortTooSmallError, MissingDatasetVersionError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     try:
