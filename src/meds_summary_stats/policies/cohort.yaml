@@ -121,3 +121,12 @@ rules:
       on_added: warning,
       on_removed: warning,
     }
+  # A distribution crossing a floor gains or loses keys (positives withheld, a tail quantile reported).
+  - {
+      path: time_to_label_event.**,
+      kind: relative,
+      warn: 0.0,
+      error: 0.05,
+      on_added: warning,
+      on_removed: warning,
+    }

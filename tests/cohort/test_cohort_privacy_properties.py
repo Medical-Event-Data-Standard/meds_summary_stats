@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 import polars as pl
-from cohort_helpers import build_cohort, truth_cells
+from cohort_helpers import build_admissions, build_cohort, truth_cells
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -108,3 +108,24 @@ def test_dataset_measures_never_isolate_the_subjects_outside_the_cohort(n_subjec
     assert ("n_subjects_with_death" in stats["counts"]) is not hidden
     age = stats["per_subject"]["age_years"]
     assert all(v <= 90 for v in age.get("quantiles", {}).values()) and age.get("mean", 0) <= 90
+
+
+@settings(max_examples=25, deadline=None)
+@given(n_subjects=st.integers(20, 400), prevalence=st.floats(0.0, 1.0), seed=st.integers(0, 10_000))
+def test_time_to_label_event_shows_positives_only_with_the_outcome(n_subjects, prevalence, seed):
+    """Positives' times are summarized only where their outcome is shown, and never as an extreme."""
+    with tempfile.TemporaryDirectory() as d:
+        labels, meds, raw = build_admissions(Path(d), n_subjects=n_subjects, prevalence=prevalence, seed=seed)
+        stats = extract_cohort_stats(labels, meds, CFG)
+    block = stats["time_to_label_event"]
+    blob = json.dumps(block)
+    assert not any(str(s) in blob for s in raw["subject_id"].unique())
+    assert '"min"' not in blob and '"max"' not in blob
+
+    cells = [(stats["counts"], block["days"])]
+    cells += [(stats["splits"]["by_split"][k], v) for k, v in block["by_split"].items()]
+    for outcome, timing in cells:
+        if "prevalence" not in outcome:
+            assert timing["positive"] == {"suppressed": True}
+    # A split the splits table leaves out is not described here either.
+    assert set(block["by_split"]) <= set(stats["splits"]["by_split"]) - {SUPPRESSED}

@@ -45,6 +45,10 @@ if TYPE_CHECKING:
 #: Columns of the MEDS label schema this version reads.
 LABEL_COLUMNS = ("subject_id", "prediction_time", "boolean_value")
 
+#: Optional columns of the MEDS label schema, read when present: durations from each prediction time to the
+#: event that settled its label (null for a negative), and to the start and end of its label window.
+LABEL_TIMING_COLUMNS = ("time_to_label_event", "time_to_label_window_start", "time_to_label_window_end")
+
 #: Fields of ``metadata/dataset.json`` copied into the ``dataset`` block.
 DATASET_FIELDS = ("dataset_name", "dataset_version", "etl_name", "etl_version", "meds_version")
 
@@ -98,7 +102,12 @@ def _read_labels(files: list[Path]) -> pl.DataFrame:
     missing = [c for c in LABEL_COLUMNS if c not in schema]
     if missing:
         raise ValueError(f"Label files lack required columns {missing}; found {sorted(schema)}")
-    return pl.concat([pl.read_parquet(fp, columns=list(LABEL_COLUMNS)) for fp in files])
+    parts = []
+    for fp in files:
+        timing = [c for c in LABEL_TIMING_COLUMNS if c in pl.read_parquet_schema(fp)]
+        parts.append(pl.read_parquet(fp, columns=[*LABEL_COLUMNS, *timing]))
+    # A file without the timing columns contributes nulls to them.
+    return pl.concat(parts, how="diagonal_relaxed")
 
 
 def _raw_cell(frame: pl.DataFrame) -> dict[str, int]:
@@ -342,6 +351,84 @@ def _temporal_blocks(
     return age, history, quality
 
 
+def _timing_cell(frame: pl.DataFrame, cfg: CohortConfig, show_positive: bool) -> dict[str, Any]:
+    """The days to the label event over all of ``frame``'s samples, and over its positives when allowed."""
+
+    def days(part: pl.DataFrame) -> dict[str, Any]:
+        part = part.filter(pl.col("days").is_not_null())
+        return rounded_distribution(part["days"], cfg, n_subjects=part["subject_id"].n_unique())
+
+    positive = frame.filter(pl.col("boolean_value"))
+    return {
+        "all": days(frame),
+        "positive": days(positive) if show_positive else {"suppressed": True},
+    }
+
+
+def _in_days(column: str) -> pl.Expr:
+    return pl.col(column).dt.total_microseconds() / (_SECONDS_PER_DAY * 1_000_000)
+
+
+def _label_timing(
+    df: pl.DataFrame,
+    assignment: pl.DataFrame | None,
+    by_split: Mapping[str, Any] | None,
+    cfg: CohortConfig,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """The ``time_to_label_event`` block and its quality counters, from the label files' timing columns.
+
+    A sample's ``days`` is the time from its prediction to the event that settled its label: the label event
+    for a positive, the end of its label window for a negative. Positives are summarized only where the
+    outcome itself may be shown: in the cohort when ``outcome_reportable``, and in a split only when
+    ``by_split`` shows that split's outcome. A split ``by_split`` leaves out is left out here too, so its size
+    does not reappear as a distribution's ``n``.
+    """
+    if not any(c in df.columns for c in LABEL_TIMING_COLUMNS):
+        return {"present": False}, {}
+    df = df.with_columns(
+        pl.col(c).cast(pl.Duration("us")) if c in df.columns else pl.lit(None, pl.Duration("us")).alias(c)
+        for c in LABEL_TIMING_COLUMNS
+    )
+    labeled = df.filter(pl.col("prediction_time").is_not_null() & pl.col("boolean_value").is_not_null())
+    frame = labeled.with_columns(
+        pl.when(pl.col("boolean_value"))
+        .then(_in_days("time_to_label_event"))
+        .otherwise(_in_days("time_to_label_window_end"))
+        .alias("days"),
+        _in_days("time_to_label_window_start").alias("window_start_days"),
+        _in_days("time_to_label_window_end").alias("window_end_days"),
+    )
+    quality = {
+        "n_samples_without_label_timing": frame.filter(pl.col("days").is_null()).height,
+        "n_samples_with_label_event_before_prediction": frame.filter(pl.col("days") < 0).height,
+    }
+
+    def window(column: str) -> dict[str, Any]:
+        part = frame.filter(pl.col(column).is_not_null())
+        return rounded_distribution(part[column], cfg, n_subjects=part["subject_id"].n_unique())
+
+    block: dict[str, Any] = {
+        "present": True,
+        "days": _timing_cell(frame, cfg, outcome_reportable(_raw_cell(frame), cfg)),
+        "window_start_days": window("window_start_days"),
+        "window_end_days": window("window_end_days"),
+    }
+    if assignment is not None and by_split is not None:
+        split_frame = frame.join(assignment, on="subject_id", how="left").with_columns(
+            pl.col("split").fill_null(UNASSIGNED)
+        )
+        block["by_split"] = {
+            str(name): _timing_cell(
+                part,
+                cfg,
+                "prevalence" in by_split[str(name)] and outcome_reportable(_raw_cell(part), cfg),
+            )
+            for (name,), part in sorted(split_frame.group_by("split"), key=lambda kv: str(kv[0][0]))
+            if str(name) in by_split
+        }
+    return block, quality
+
+
 #: The ``counts`` field that, with ``PER_SUBJECT_MEASURES``, mirrors the dataset document.
 DEATH_COUNT = "n_subjects_with_death"
 
@@ -408,7 +495,9 @@ def extract_cohort_stats(
     """Summarizes a cohort as a JSON-serializable document of suppressed, rounded aggregates.
 
     Args:
-        labels: A directory of MEDS label parquet files (searched recursively), or one such file.
+        labels: A directory of MEDS label parquet files (searched recursively), or one such file. Their
+            optional label timing columns (``time_to_label_event``, ``time_to_label_window_start``,
+            ``time_to_label_window_end``), when present, fill ``time_to_label_event``.
         meds_dir: The MEDS dataset root the labels were extracted from. Its
             ``metadata/subject_splits.parquet`` assigns splits, its ``metadata/dataset.json``
             supplies provenance, and its ``data`` shards give each subject's birth and first event,
@@ -515,6 +604,7 @@ def extract_cohort_stats(
 
     splits_fp = meds_dir / "metadata" / "subject_splits.parquet"
     splits: dict[str, Any] = {"present": splits_fp.is_file()}
+    assignment = None
     if splits["present"]:
         assignment = pl.read_parquet(splits_fp, columns=["subject_id", "split"]).unique("subject_id")
         by_split = df.join(assignment, on="subject_id", how="left").with_columns(
@@ -528,6 +618,8 @@ def extract_cohort_stats(
     age, history, temporal_quality = _temporal_blocks(df, meds_dir, cfg)
     if history["present"]:
         history.update(_history_volume(df, meds_dir, cfg))
+
+    timing, timing_quality = _label_timing(df, assignment, splits.get("by_split"), cfg)
 
     per_subject = df.group_by("subject_id").agg(pl.len().alias("n_samples"))
     duplicates = df.height - df.select("subject_id", "prediction_time").n_unique()
@@ -545,6 +637,7 @@ def extract_cohort_stats(
         "per_subject": {"n_samples": rounded_distribution(per_subject["n_samples"], cfg), **measures},
         "age_at_prediction": age,
         "history": history,
+        "time_to_label_event": timing,
         "time": {"by_year": keyed_outcome_cells(_cells(by_year, "year"), cfg)},
         "demographics": _demographic_blocks(df, meds_dir, mapping, cfg),
         "quality": small_counts(
@@ -552,6 +645,7 @@ def extract_cohort_stats(
                 "n_duplicate_samples": duplicates,
                 "n_null_prediction_time": df["prediction_time"].null_count(),
                 **temporal_quality,
+                **timing_quality,
             },
             cfg,
         ),
