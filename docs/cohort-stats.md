@@ -186,7 +186,9 @@ Comparison uses the same engine, policy format and reports as dataset documents,
 
 - Any movement is reported. Subject and sample counts fail at 1%, prevalence at 1 point (2 points
     inside a table), everything else at 5%.
-- A different task definition (`task.config_sha256`) or dataset name always fails.
+- A different task definition (`task.config_sha256`) or dataset name always fails. A task file whose
+    `metadata` alone changed is the same definition when both files record the same
+    `task.definition_sha256`.
 - A cell crossing a suppression floor is a warning.
 - A different `dataset.dataset_version` relaxes numeric findings to informational: a new release is
     expected to move the cohort.
@@ -249,7 +251,14 @@ extract_MEDS_cohort_stats labels/ meds/ --output-root cohort_stats \
 
 `check_MEDS_cohort_stats` then compares each file's recorded task digest with the task YAML in the
 repository. It reads no data, so it can run in public CI and flag the files someone with data access
-needs to regenerate after a task is edited:
+needs to regenerate after a task is edited.
+
+A file records two digests of its task YAML: `task.config_sha256`, of the file's bytes, and
+`task.definition_sha256`, of the parsed YAML without its top-level `metadata` block, as canonical JSON
+(so comments, formatting and key order don't count either). `metadata` describes the task (its
+description, the datasets that support it) and defines no cohort, so an edit that only changes it, such
+as unlisting a dataset, leaves the file fresh. Files written before `definition_sha256` existed match
+only on the bytes:
 
 ```yaml
   - name: Cohort stats are up to date with the task definitions

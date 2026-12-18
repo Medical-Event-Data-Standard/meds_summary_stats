@@ -38,6 +38,7 @@ from .demographics import (
     assign_categories,
     validate_demographics,
 )
+from .store import definition_sha256
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -390,6 +391,7 @@ def _provenance(
     task: dict[str, Any] = {"name": task_name}
     if task_config is not None:
         task["config_sha256"] = hashlib.sha256(Path(task_config).read_bytes()).hexdigest()
+        task["definition_sha256"] = definition_sha256(task_config)
         if task_name is None:
             task["name"] = Path(task_config).stem
     return dataset, task

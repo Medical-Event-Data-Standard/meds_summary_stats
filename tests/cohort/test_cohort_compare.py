@@ -38,7 +38,10 @@ def test_an_edited_task_fails_even_when_the_numbers_agree(tmp_path):
     before.write_text("trigger: icu_admission\n")
     after.write_text("trigger: hospital_admission\n")
     report = compare_cohort_stats(extract(tmp_path / "a", before), extract(tmp_path / "b", after))
-    assert [f.path for f in report.findings if str(f.severity) == "error"] == ["task.config_sha256"]
+    assert [f.path for f in report.findings if str(f.severity) == "error"] == [
+        "task.config_sha256",
+        "task.definition_sha256",
+    ]
 
 
 def test_a_new_dataset_version_relaxes_the_numbers(tmp_path):
@@ -66,6 +69,11 @@ def test_store_round_trip_through_the_cli(tmp_path, capsys):
     assert check_main([str(root), "--tasks-dir", str(tasks)]) == 0
     assert "fresh" in capsys.readouterr().out
 
+    # Editing only the task's metadata (e.g. unlisting a dataset) keeps it fresh.
+    task.write_text("# x: unlisted\ntrigger: icu_admission\nmetadata: {supported_datasets: [synthetic]}\n")
+    assert check_main([str(root), "--tasks-dir", str(tasks)]) == 0
+    assert "fresh        synthetic/1.0/mortality/in_icu" in capsys.readouterr().out
+
     # Editing the task makes the stored file stale, with no data needed to notice.
     task.write_text("trigger: hospital_admission\n")
     assert check_main([str(root), "--tasks-dir", str(tasks)]) == 1
@@ -89,3 +97,13 @@ def test_cli_writes_the_machine_readable_report(tmp_path):
     report = tmp_path / "report.json"
     assert compare_main([str(baseline), str(current), "--output", str(report), "--quiet"]) == 0
     assert json.loads(report.read_text())["status"] == "pass"
+
+
+def test_a_metadata_only_edit_is_the_same_task(tmp_path):
+    before, after = tmp_path / "before.yaml", tmp_path / "after.yaml"
+    before.write_text("trigger: icu_admission\nmetadata:\n  supported_datasets: [a, b]\n")
+    after.write_text("# b unlisted\ntrigger: icu_admission\nmetadata:\n  supported_datasets: [a]\n")
+    baseline, current = extract(tmp_path / "a", before), extract(tmp_path / "b", after)
+    assert baseline["task"]["config_sha256"] != current["task"]["config_sha256"]
+    assert baseline["task"]["definition_sha256"] == current["task"]["definition_sha256"]
+    assert not compare_cohort_stats(baseline, current).failed
