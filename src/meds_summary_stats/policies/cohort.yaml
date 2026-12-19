@@ -4,7 +4,8 @@
 # with `extends: cohort` (a file given to `compare_MEDS_cohort_stats` without `extends` does so).
 #
 # Any movement is reported. Subject and sample counts fail at 1%, prevalence at 1 point (2 points inside a
-# table), everything else at 5%. A different task definition or dataset name always fails. A cell crossing a
+# table), everything else at 5%. A different task definition or dataset name always fails; a task file
+# whose `metadata` alone changed (same `task.definition_sha256`) is the same definition. A cell crossing a
 # suppression floor is a warning. A new `dataset.dataset_version` relaxes numeric findings to informational,
 # since a new release is expected to move the cohort.
 extends: none
@@ -16,6 +17,7 @@ rules:
   - { path: meds_summary_stats_version, kind: ignore }
   - { path: task.name, kind: exact }
   - { path: task.config_sha256, kind: exact }
+  - { path: task.definition_sha256, kind: exact }
   - { path: dataset.dataset_name, kind: exact }
   - { path: dataset.etl_name, kind: exact, on_change: warning }
   - { path: dataset.etl_version, kind: exact, on_change: warning }

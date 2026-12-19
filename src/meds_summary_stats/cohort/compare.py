@@ -6,6 +6,7 @@ built-in ``cohort`` policy (``meds_summary_stats/policies/cohort.yaml``).
 
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -80,6 +81,17 @@ def compare_cohort_stats(
         >>> report.status, report.findings[0].path
         ('fail', 'task.config_sha256')
 
+        When both documents record the definition digest and it is the same, the task file changed only
+        in its ``metadata`` (e.g. its list of supported datasets), so the cohort is the same:
+
+        >>> defined = deepcopy(base); defined["task"]["definition_sha256"] = "dd"
+        >>> relisted = deepcopy(defined); relisted["task"]["config_sha256"] = "bb"
+        >>> compare_cohort_stats(defined, relisted).status
+        'pass'
+        >>> redefined = deepcopy(relisted); redefined["task"]["definition_sha256"] = "ee"
+        >>> [f.path for f in compare_cohort_stats(defined, redefined).findings if f.severity == "error"]
+        ['task.config_sha256', 'task.definition_sha256']
+
         A new dataset release is expected to move the cohort, so its numbers only inform:
 
         >>> released = deepcopy(shrunk); released["dataset"]["dataset_version"] = "2.0"
@@ -87,4 +99,21 @@ def compare_cohort_stats(
         >>> report.failed, report.relaxed
         (False, True)
     """
+    current = _same_definition(baseline, current)
     return compare_summary_stats(baseline, current, policy or load_cohort_policy())
+
+
+def _same_definition(baseline: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """``current``, with the baseline's ``config_sha256`` if both record the same ``definition_sha256``.
+
+    The file digest then differs only because of the task's ``metadata``, which defines no cohort.
+    """
+    base_task, task = baseline.get("task") or {}, current.get("task") or {}
+    definition = task.get("definition_sha256")
+    if not definition or definition != base_task.get("definition_sha256"):
+        return current
+    if task.get("config_sha256") == base_task.get("config_sha256"):
+        return current
+    current = deepcopy(current)
+    current["task"]["config_sha256"] = base_task.get("config_sha256")
+    return current
