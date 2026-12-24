@@ -154,3 +154,83 @@ def truth_cells(raw: pl.DataFrame, key: str) -> dict[str, tuple[int, int, int]]:
         )
         for (name,), part in raw.group_by(key)
     }
+
+
+def build_admissions(
+    root: Path,
+    n_subjects: int,
+    prevalence: float,
+    seed: int = 0,
+    window_days: float | None = None,
+    timing: bool = True,
+) -> tuple[Path, Path, pl.DataFrame]:
+    """A MEDS root of one admission per subject and its labels for in-hospital death, plus the truth.
+
+    The prediction is 24 hours after admission, which is where the label window starts; the subject then
+    either dies (a positive) or is discharged (a negative), and ``end`` in the returned frame is when. The
+    window ends there too, or ``window_days`` after the prediction for a fixed window. Deaths fall within 1
+    to 14 days of the prediction and discharges within 1 to 40 days, so a 60-day window has all of its
+    positives in its first two weeks.
+
+    With ``timing``, the labels carry the MEDS label timing columns, as a labeler that tracks them writes.
+    """
+    rng = random.Random(seed)
+    names = ("train", "tuning", "held_out")
+    rows, truth = [], []
+    for i in range(n_subjects):
+        subject = ID_OFFSET + i
+        split = rng.choices(names, (0.7, 0.15, 0.15))[0]
+        admitted = datetime(2015, 1, 1) + timedelta(days=rng.randrange(1000), minutes=rng.randrange(1440))
+        predicted = admitted + timedelta(hours=24)
+        dies = rng.random() < prevalence
+        days = rng.uniform(1, 14) if dies else rng.uniform(1, 40)
+        end = (predicted + timedelta(days=days)).replace(microsecond=0)
+        rows += [
+            {"subject_id": subject, "time": admitted, "code": "HOSPITAL_ADMISSION", "split": split},
+            {"subject_id": subject, "time": admitted + timedelta(hours=1), "code": "LAB//A", "split": split},
+            {
+                "subject_id": subject,
+                "time": end,
+                "code": "MEDS_DEATH" if dies else "HOSPITAL_DISCHARGE",
+                "split": split,
+            },
+        ]
+        truth.append(
+            {
+                "subject_id": subject,
+                "prediction_time": predicted,
+                "boolean_value": dies,
+                "split": split,
+                "end": end,
+            }
+        )
+    truth = pl.DataFrame(truth)
+    events = pl.DataFrame(
+        rows,
+        schema={"subject_id": pl.Int64, "time": pl.Datetime("us"), "code": pl.String, "split": pl.String},
+    )
+    labels_dir, meds_dir = root / "labels", root / "meds"
+    (meds_dir / "metadata").mkdir(parents=True)
+    for name in names:
+        part = truth.filter(pl.col("split") == name)
+        if part.height:
+            (labels_dir / name).mkdir(parents=True)
+            to_end = pl.col("end") - pl.col("prediction_time")
+            window_end = to_end if window_days is None else pl.lit(timedelta(days=window_days))
+            columns = [
+                pl.when(pl.col("boolean_value")).then(to_end).alias("time_to_label_event"),
+                pl.lit(timedelta(0)).alias("time_to_label_window_start"),
+                window_end.alias("time_to_label_window_end"),
+            ]
+            part.select(
+                "subject_id", "prediction_time", "boolean_value", *(columns if timing else [])
+            ).write_parquet(labels_dir / name / "0.parquet")
+            (meds_dir / "data" / name).mkdir(parents=True)
+            events.filter(pl.col("split") == name).drop("split").sort("subject_id", "time").write_parquet(
+                meds_dir / "data" / name / "0.parquet"
+            )
+    truth.select("subject_id", "split").write_parquet(meds_dir / "metadata" / "subject_splits.parquet")
+    (meds_dir / "metadata" / "dataset.json").write_text(
+        json.dumps({"dataset_name": "synthetic", "dataset_version": "1.0"})
+    )
+    return labels_dir, meds_dir, truth
