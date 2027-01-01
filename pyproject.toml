@@ -33,7 +33,7 @@ dev = [
   # hook. Pinning it here (in addition to the pre-commit hook's
   # additional_dependencies) gives a single source of truth and keeps local
   # `uv run mdformat ...` runs consistent with CI pre-commit runs.
-  "shfmt-py==4.2.0",
+  "shfmt-py==4.3.0",
 ]
 docs = []
 
